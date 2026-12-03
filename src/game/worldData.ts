@@ -3,7 +3,6 @@ import {
   BuildPlot,
   CropPlot,
   NPC,
-  QuestObjective,
   RepairSite,
   ResourceNode,
   SharedHouse,
@@ -13,18 +12,366 @@ import {
 
 export const MAP_COLS = 112;
 export const MAP_ROWS = 84;
+export const CHUNK_SIZE = 16;
 export const TILE_SIZE = 32;
 
+export function isInBaseMap(tx: number, ty: number): boolean {
+  return tx >= 0 && tx < MAP_COLS && ty >= 0 && ty < MAP_ROWS;
+}
+
+function hash2D(x: number, y: number, seed = 1337): number {
+  let h = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = h ^ (h >>> 16);
+  return (h >>> 0) / 4294967295;
+}
+
+function smoothNoise(x: number, y: number, scale: number, seed = 1337): number {
+  const sx = x / scale;
+  const sy = y / scale;
+  const ix = Math.floor(sx);
+  const iy = Math.floor(sy);
+  const fx = sx - ix;
+  const fy = sy - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+
+  const a = hash2D(ix, iy, seed);
+  const b = hash2D(ix + 1, iy, seed);
+  const c = hash2D(ix, iy + 1, seed);
+  const d = hash2D(ix + 1, iy + 1, seed);
+
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+
+function fbm(x: number, y: number, seed = 1337): number {
+  return (
+    smoothNoise(x, y, 28, seed) * 0.55 +
+    smoothNoise(x, y, 12, seed + 71) * 0.3 +
+    smoothNoise(x, y, 5, seed + 193) * 0.15
+  );
+}
+
+export function getProceduralTile(tx: number, ty: number): TileType {
+  // Seamless road extensions exiting the base village infinitely
+  const northSouthWiggle = Math.round(Math.sin(ty * 0.08) * 3);
+  if (
+    (tx === 39 + northSouthWiggle || tx === 40 + northSouthWiggle) &&
+    (ty < 0 || ty >= MAP_ROWS)
+  ) {
+    return 'dirt_path';
+  }
+  const eastWestWiggle = Math.round(Math.sin(tx * 0.07) * 3);
+  if (
+    (ty === 29 + eastWestWiggle || ty === 30 + eastWestWiggle) &&
+    (tx < 0 || tx >= MAP_COLS)
+  ) {
+    return 'dirt_path';
+  }
+
+  // Continuation of main river vertically
+  const riverWave = Math.round(Math.sin(ty * 0.14) * 2.5);
+  if (tx >= 58 + riverWave && tx <= 62 + riverWave) {
+    return tx === 60 + riverWave || tx === 61 + riverWave ? 'deep_water' : 'water';
+  }
+
+  // Procedural meandering wilderness rivers & lakes
+  const riverRidge = Math.abs(fbm(tx, ty, 4099) - 0.5);
+  if (riverRidge < 0.024) return 'deep_water';
+  if (riverRidge < 0.048) return 'water';
+  if (riverRidge < 0.068) return 'sand';
+
+  const moisture = fbm(tx + 431, ty - 289, 7919);
+  const elevation = fbm(tx - 197, ty + 613, 9103);
+
+  // Rocky mineral highlands
+  if (elevation > 0.72) return 'stone_floor';
+
+  // Forest & Savanna biomes based on moisture & quadrant bias
+  const eastSavannaBias = tx > 60 && ty < 48 ? -0.14 : 0;
+  const northForestBias = ty < 12 ? 0.12 : 0;
+  const m = moisture + eastSavannaBias + northForestBias;
+
+  if (m > 0.56) return 'forest_grass';
+  if (m < 0.39) return 'savanna_grass';
+
+  return hash2D(tx, ty, 515) > 0.88 ? 'grass_flower' : 'grass';
+}
+
+export function generateProceduralChunk(
+  cx: number,
+  cy: number
+): {
+  tiles: TileType[];
+  resources: ResourceNode[];
+  animals: Animal[];
+} {
+  const tiles: TileType[] = new Array(CHUNK_SIZE * CHUNK_SIZE);
+  const resources: ResourceNode[] = [];
+  const animals: Animal[] = [];
+
+  let forestVotes = 0;
+  let savannaVotes = 0;
+  let stoneVotes = 0;
+
+  for (let ly = 0; ly < CHUNK_SIZE; ly++) {
+    const ty = cy * CHUNK_SIZE + ly;
+    for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+      const tx = cx * CHUNK_SIZE + lx;
+      const idx = ly * CHUNK_SIZE + lx;
+
+      if (isInBaseMap(tx, ty)) {
+        tiles[idx] = 'grass';
+        continue;
+      }
+
+      const t = getProceduralTile(tx, ty);
+      tiles[idx] = t;
+
+      if (t === 'forest_grass') forestVotes++;
+      else if (t === 'savanna_grass') savannaVotes++;
+      else if (t === 'stone_floor') stoneVotes++;
+
+      // Deterministic resources (never overwrite dirt paths or water)
+      if (t === 'water' || t === 'deep_water' || t === 'dirt_path' || t === 'sand') continue;
+
+      const r = hash2D(tx, ty, 8821);
+      if (t === 'stone_floor') {
+        if (r > 0.965) {
+          resources.push({
+            id: `proc_iron_${tx}_${ty}`,
+            kind: 'iron_ore',
+            tx,
+            ty,
+            hp: 4,
+            maxHp: 4,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.88) {
+          resources.push({
+            id: `proc_rock_${tx}_${ty}`,
+            kind: 'rock',
+            tx,
+            ty,
+            hp: 3,
+            maxHp: 3,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        }
+      } else if (t === 'forest_grass') {
+        if (r > 0.9965) {
+          resources.push({
+            id: `proc_chest_${tx}_${ty}`,
+            kind: 'coin_chest',
+            tx,
+            ty,
+            hp: 1,
+            maxHp: 1,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.97) {
+          resources.push({
+            id: `proc_iron_${tx}_${ty}`,
+            kind: 'iron_ore',
+            tx,
+            ty,
+            hp: 4,
+            maxHp: 4,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.86) {
+          resources.push({
+            id: `proc_pine_${tx}_${ty}`,
+            kind: (tx + ty) % 3 === 0 ? 'tree' : 'pine_tree',
+            tx,
+            ty,
+            hp: 3,
+            maxHp: 3,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.82 && r <= 0.84) {
+          resources.push({
+            id: `proc_bush_${tx}_${ty}`,
+            kind: 'bush',
+            tx,
+            ty,
+            hp: 2,
+            maxHp: 2,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        }
+      } else if (t === 'savanna_grass') {
+        if (r > 0.996) {
+          resources.push({
+            id: `proc_chest_${tx}_${ty}`,
+            kind: 'coin_chest',
+            tx,
+            ty,
+            hp: 1,
+            maxHp: 1,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.945) {
+          resources.push({
+            id: `proc_tree_${tx}_${ty}`,
+            kind: 'tree',
+            tx,
+            ty,
+            hp: 3,
+            maxHp: 3,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.92 && r <= 0.935) {
+          resources.push({
+            id: `proc_bush_${tx}_${ty}`,
+            kind: 'bush',
+            tx,
+            ty,
+            hp: 2,
+            maxHp: 2,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        }
+      } else {
+        // Grass / flower meadow
+        if (r > 0.997) {
+          resources.push({
+            id: `proc_chest_${tx}_${ty}`,
+            kind: 'coin_chest',
+            tx,
+            ty,
+            hp: 1,
+            maxHp: 1,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.945) {
+          resources.push({
+            id: `proc_tree_${tx}_${ty}`,
+            kind: 'tree',
+            tx,
+            ty,
+            hp: 3,
+            maxHp: 3,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        } else if (r > 0.925 && r <= 0.935) {
+          resources.push({
+            id: `proc_bush_${tx}_${ty}`,
+            kind: 'bush',
+            tx,
+            ty,
+            hp: 2,
+            maxHp: 2,
+            respawnTimer: 0,
+            hitFlash: 0,
+          });
+        }
+      }
+    }
+  }
+
+  // Spawn up to 2 habitat wildlife in outer chunks
+  const centerLx = Math.floor(CHUNK_SIZE / 2);
+  const centerLy = Math.floor(CHUNK_SIZE / 2);
+  const spawnTx = cx * CHUNK_SIZE + centerLx;
+  const spawnTy = cy * CHUNK_SIZE + centerLy;
+
+  if (!isInBaseMap(spawnTx, spawnTy)) {
+    const centerTile = tiles[centerLy * CHUNK_SIZE + centerLx];
+    if (
+      centerTile !== 'water' &&
+      centerTile !== 'deep_water' &&
+      !resources.some((r) => r.tx === spawnTx && r.ty === spawnTy)
+    ) {
+      const roll = hash2D(cx, cy, 4242);
+      if (roll > 0.35) {
+        let kind: Animal['kind'] = 'rabbit';
+        let habitat: Animal['habitat'] = 'meadow';
+        let hp = 2;
+        let friendly = false;
+
+        if (forestVotes > 70) {
+          kind = roll > 0.68 ? 'boar' : 'deer';
+          habitat = roll > 0.68 ? 'deep_forest' : 'forest';
+          hp = kind === 'boar' ? 5 : 4;
+        } else if (savannaVotes > 65) {
+          if (roll > 0.88) {
+            kind = 'giraffe';
+            habitat = 'savanna';
+            hp = 999;
+            friendly = true;
+          } else if (roll > 0.6) {
+            kind = 'cow';
+            habitat = 'savanna';
+            hp = 5;
+          } else {
+            kind = 'sheep';
+            habitat = 'savanna';
+            hp = 3;
+          }
+        } else if (stoneVotes < 90) {
+          kind = roll > 0.65 ? 'chicken' : 'rabbit';
+          habitat = 'meadow';
+          hp = 2;
+        }
+
+        animals.push({
+          id: `proc_ani_${cx}_${cy}`,
+          kind,
+          habitat,
+          x: spawnTx * TILE_SIZE,
+          y: spawnTy * TILE_SIZE,
+          vx: 0,
+          vy: 0,
+          dir: roll > 0.5 ? 'left' : 'right',
+          hp,
+          maxHp: hp,
+          state: 'idle',
+          stateTimer: 1.5,
+          animFrame: 0,
+          hitFlash: 0,
+          homeX: spawnTx * TILE_SIZE,
+          homeY: spawnTy * TILE_SIZE,
+          friendly,
+        });
+      }
+    }
+  }
+
+  return { tiles, resources, animals };
+}
+
 export function getZoneName(tx: number, ty: number): string {
-  if (ty <= 16) return 'Hutan Pinus Utara';
-  if (tx >= 68 && ty <= 38) return 'Sabana & Cagar Alam Timur';
-  if (tx >= 70 && ty > 38) return 'Hutan Belantara Tenggara';
-  if (tx >= 45 && ty >= 44) return 'Danau Jernih Selatan';
-  if (tx <= 27 && ty <= 29) return 'Tambang Bukit Barat';
-  if (tx >= 10 && tx <= 30 && ty >= 31 && ty <= 52) return 'Kebun Pertanian Subur';
-  if (tx >= 32 && tx <= 50 && ty >= 32 && ty <= 45) return 'Halaman Rumah & Kandang';
-  if (tx >= 28 && tx <= 53 && ty >= 17 && ty <= 31) return 'Pasar & Alun-Alun Desa';
-  return 'Padang Rumput Desa';
+  if (isInBaseMap(tx, ty)) {
+    if (ty <= 16) return 'Hutan Pinus Utara';
+    if (tx >= 68 && ty <= 38) return 'Sabana & Cagar Alam Timur';
+    if (tx >= 70 && ty > 38) return 'Hutan Belantara Tenggara';
+    if (tx >= 45 && ty >= 44) return 'Danau Jernih Selatan';
+    if (tx <= 27 && ty <= 29) return 'Tambang Bukit Barat';
+    if (tx >= 10 && tx <= 30 && ty >= 31 && ty <= 52) return 'Kebun Pertanian Subur';
+    if (tx >= 32 && tx <= 50 && ty >= 32 && ty <= 45) return 'Halaman Rumah Helio & Lune';
+    if (tx >= 28 && tx <= 53 && ty >= 17 && ty <= 31) return 'Pasar & Alun-Alun Desa';
+    return 'Padang Rumput Desa';
+  }
+
+  const t = getProceduralTile(tx, ty);
+  const dist = Math.round(Math.hypot(tx - 40, ty - 36));
+  if (t === 'forest_grass') return `Rimba Tak Terbatas (${dist}m)`;
+  if (t === 'savanna_grass') return `Sabana Luas (${dist}m)`;
+  if (t === 'stone_floor') return `Pegunungan Batu (${dist}m)`;
+  if (t === 'water' || t === 'deep_water' || t === 'sand') return `Sungai Belantara (${dist}m)`;
+  return `Padang Petualangan (${dist}m)`;
 }
 
 export function buildWorldMap(): {
@@ -40,7 +387,6 @@ export function buildWorldMap(): {
   lamps: { tx: number; ty: number }[];
   npcs: NPC[];
   animals: Animal[];
-  quests: QuestObjective[];
   houses: { tx: number; ty: number; w: number; h: number; label: string; roofColor: string }[];
 } {
   const tiles: TileType[][] = Array.from({ length: MAP_ROWS }, () =>
@@ -64,16 +410,16 @@ export function buildWorldMap(): {
     }
   };
 
-  // 1. Distinct Biomes across 112x84 map
-  fillRect(2, 2, 108, 14, 'forest_grass');       // Hutan Pinus Utara
-  fillRect(68, 16, 42, 24, 'savanna_grass');     // Sabana & Cagar Alam Timur Laut
-  fillRect(70, 40, 40, 42, 'forest_grass');      // Hutan Belantara Tenggara
+  // 1. Distinct Biomes across Base Map (112x84) with open edges into Unlimited World
+  fillRect(0, 0, MAP_COLS, 16, 'forest_grass');       // Hutan Pinus Utara
+  fillRect(68, 16, MAP_COLS - 68, 24, 'savanna_grass'); // Sabana & Cagar Alam Timur
+  fillRect(70, 40, MAP_COLS - 70, MAP_ROWS - 40, 'forest_grass'); // Hutan Belantara Tenggara
 
   // 2. River & Grand Southern Lake
   for (let y = 0; y < MAP_ROWS; y++) {
-    const wave = Math.round(Math.sin(y * 0.18) * 1.5);
-    for (let dx = 0; dx < 4; dx++) {
-      setTile(59 + wave + dx, y, dx === 1 || dx === 2 ? 'deep_water' : 'water');
+    const wave = Math.round(Math.sin(y * 0.14) * 2.5);
+    for (let dx = 0; dx < 5; dx++) {
+      setTile(58 + wave + dx, y, dx === 2 || dx === 3 ? 'deep_water' : 'water');
     }
   }
   for (let y = 46; y <= 74; y++) {
@@ -88,23 +434,23 @@ export function buildWorldMap(): {
   }
 
   // Stone ford in north forest (y=12)
-  fillRect(57, 12, 7, 2, 'cobble');
+  fillRect(57, 12, 8, 2, 'cobble');
 
   // 3. Central Market & Village Plaza (x=31..51, y=19..30)
   fillRect(31, 19, 21, 12, 'cobble');
 
-  // 4. Homestead Yard right below the plaza! (x=33..48, y=33..44)
+  // 4. Homestead Yard right below the plaza (x=33..48, y=33..44)
   fillRect(33, 33, 16, 12, 'grass');
-  fillRect(37, 34, 6, 4, 'cobble'); // Starter house yard cobble
+  fillRect(37, 34, 6, 4, 'cobble');
 
-  // 5. Neat Roads connecting every zone clearly
-  fillRect(12, 29, 48, 2, 'dirt_path'); // Main West-East Road up to river
-  fillRect(63, 29, 36, 2, 'dirt_path'); // East Savanna Road
-  fillRect(39, 12, 2, 42, 'dirt_path'); // Central North-South Avenue
-  fillRect(39, 52, 8, 2, 'dirt_path');  // Road to Lake Pier
-  fillRect(14, 19, 18, 2, 'dirt_path'); // Road to Quarry
-  fillRect(26, 34, 13, 2, 'dirt_path'); // Farm to Homestead path
-  fillRect(76, 16, 2, 54, 'dirt_path'); // Deep East Trail
+  // 5. Neat Roads connecting every zone AND extending to all 4 outer map edges!
+  fillRect(0, 29, 60, 2, 'dirt_path');               // West Infinite Trail -> Plaza -> River
+  fillRect(63, 29, MAP_COLS - 63, 2, 'dirt_path');   // River -> Savanna -> East Infinite Trail
+  fillRect(39, 0, 2, MAP_ROWS, 'dirt_path');         // Central North-South Infinite Avenue
+  fillRect(39, 52, 8, 2, 'dirt_path');               // Road to Lake Pier
+  fillRect(14, 19, 18, 2, 'dirt_path');              // Road to Quarry
+  fillRect(26, 34, 13, 2, 'dirt_path');              // Farm to Homestead path
+  fillRect(76, 16, 2, 54, 'dirt_path');              // Deep East Trail
 
   // Broken East Bridge across river (x=58..63, y=29..30)
   fillRect(58, 29, 6, 2, 'bridge_broken');
@@ -118,21 +464,18 @@ export function buildWorldMap(): {
   // 7. North-West Stone Quarry (x=8..25, y=16..27)
   fillRect(8, 16, 18, 11, 'stone_floor');
 
-  // Scatter flowers densely on meadow grass
-  for (let y = 3; y < MAP_ROWS - 3; y++) {
-    for (let x = 3; x < MAP_COLS - 3; x++) {
+  // Scatter flowers on meadow grass
+  for (let y = 0; y < MAP_ROWS; y++) {
+    for (let x = 0; x < MAP_COLS; x++) {
       if (tiles[y][x] === 'grass' && (x * 29 + y * 13) % 11 === 0) {
         tiles[y][x] = 'grass_flower';
       }
     }
   }
 
-  // World borders & water solidity
+  // Water solidity ONLY (no outer wall barriers so players can explore unlimitedly!)
   for (let y = 0; y < MAP_ROWS; y++) {
     for (let x = 0; x < MAP_COLS; x++) {
-      if (x <= 1 || y <= 1 || x >= MAP_COLS - 2 || y >= MAP_ROWS - 2) {
-        solidMap[y][x] = true;
-      }
       const t = tiles[y][x];
       if (t === 'water' || t === 'deep_water' || t === 'bridge_broken') {
         solidMap[y][x] = true;
@@ -140,7 +483,7 @@ export function buildWorldMap(): {
     }
   }
 
-  // 8. Market & Village Shops (dense lively plaza!)
+  // 8. Market & Village Shops
   const houses = [
     { tx: 30, ty: 17, w: 4, h: 3, label: 'Toko Bibit Bu Sari', roofColor: '#dc2626' },
     { tx: 46, ty: 17, w: 4, h: 3, label: 'Pasar Pak Budi', roofColor: '#2563eb' },
@@ -157,13 +500,13 @@ export function buildWorldMap(): {
     }
   });
 
-  // 9. Starter Home (Kondisi rumah apa adanya — Stage 1 dari awal!)
+  // 9. Starter Home (Helio & Lune's Modest Home - Stage 1)
   const sharedHouse: SharedHouse = {
     tx: 38,
     ty: 34,
     widthTiles: 4,
     heightTiles: 3,
-    stage: 1, // Starts modest & habitable from day 1!
+    stage: 1,
     contribWood: 0,
     contribStone: 0,
     contribIron: 0,
@@ -175,7 +518,7 @@ export function buildWorldMap(): {
     }
   }
 
-  // 10. Buildable Plots (Bisa membangun tempat dari hasil tebang kayu!)
+  // 10. Buildable Plots
   const buildPlots: BuildPlot[] = [
     {
       id: 'build_kitchen',
@@ -249,7 +592,7 @@ export function buildWorldMap(): {
     },
   ];
 
-  // 11. Wooden Fences & Village Lamps & Signposts (eliminates map confusion!)
+  // 11. Wooden Fences, Lamps & Signposts
   const fences: { tx: number; ty: number }[] = [];
   for (let x = 11; x <= 29; x++) {
     if (x !== 20 && x !== 21) fences.push({ tx: x, ty: 31 });
@@ -274,9 +617,9 @@ export function buildWorldMap(): {
   ];
 
   const signposts: Signpost[] = [
-    { tx: 37, ty: 31, label: '↑ Pasar  ← Kebun  ↓ Danau  → Jembatan & Sabana' },
-    { tx: 29, ty: 28, label: '← Tambang & Kebun   ↑ Hutan Pinus' },
-    { tx: 55, ty: 28, label: '→ Jembatan ke Sabana & Hutan Timur' },
+    { tx: 37, ty: 31, label: '↑ Pasar  ← Kebun  ↓ Danau  → Jembatan & Rimba Tak Terbatas' },
+    { tx: 29, ty: 28, label: '← Tambang & Dunia Barat   ↑ Hutan Pinus Tanpa Batas' },
+    { tx: 55, ty: 28, label: '→ Jembatan ke Sabana & Dunia Timur' },
     { tx: 41, ty: 49, label: '→ Dermaga Pancing Danau Selatan' },
   ];
 
@@ -390,10 +733,10 @@ export function buildWorldMap(): {
     }
   });
 
-  // 14. Dense Forests, Bushes, Rocks & Chests
+  // 14. Base Forests, Bushes, Rocks & Chests
   const resources: ResourceNode[] = [];
   const addRes = (kind: ResourceNode['kind'], tx: number, ty: number, hp: number) => {
-    if (tx <= 2 || ty <= 2 || tx >= MAP_COLS - 3 || ty >= MAP_ROWS - 3) return;
+    if (tx <= 1 || ty <= 1 || tx >= MAP_COLS - 2 || ty >= MAP_ROWS - 2) return;
     if (solidMap[ty][tx]) return;
     const t = tiles[ty][tx];
     if (kind === 'rock' || kind === 'iron_ore') {
@@ -414,20 +757,15 @@ export function buildWorldMap(): {
     solidMap[ty][tx] = true;
   };
 
-  // Very dense Northern Pine Forest
   for (let y = 3; y <= 14; y += 2) {
     for (let x = 4; x <= 106; x += 3) {
-      if (x >= 36 && x <= 44) continue; // North avenue & giraffe view
-      if (x >= 55 && x <= 66) continue; // River & stone ford
-      if ((x + y) % 5 === 0) {
-        addRes('bush', x, y, 2);
-      } else {
-        addRes(y <= 10 ? 'pine_tree' : 'tree', x + (y % 2), y, 3);
-      }
+      if (x >= 36 && x <= 44) continue;
+      if (x >= 55 && x <= 66) continue;
+      if ((x + y) % 5 === 0) addRes('bush', x, y, 2);
+      else addRes(y <= 10 ? 'pine_tree' : 'tree', x + (y % 2), y, 3);
     }
   }
 
-  // Savanna scattered Acacia/Oak trees & shrubs
   for (let y = 18; y <= 37; y += 4) {
     for (let x = 70; x <= 106; x += 5) {
       if (x >= 74 && x <= 79) continue;
@@ -436,7 +774,6 @@ export function buildWorldMap(): {
     }
   }
 
-  // Dense South-East Deep Forest
   for (let y = 42; y <= 79; y += 3) {
     for (let x = 74; x <= 107; x += 3) {
       if (x >= 75 && x <= 79 && y <= 70) continue;
@@ -445,26 +782,23 @@ export function buildWorldMap(): {
     }
   }
 
-  // Lush West & South Meadow groves
   for (let y = 55; y <= 78; y += 4) {
     for (let x = 5; x <= 41; x += 5) {
+      if (x >= 37 && x <= 42) continue; // Keep South Avenue open
       addRes((x + y) % 2 === 0 ? 'tree' : 'bush', x + (y % 2), y, 3);
     }
   }
 
-  // Quarry Rocks & Iron Ore
   for (let y = 17; y <= 25; y += 2) {
     for (let x = 9; x <= 23; x += 3) {
-      if (y === 19 || y === 20) continue; // Quarry road
+      if (y === 19 || y === 20) continue;
       addRes((x + y) % 3 === 0 ? 'iron_ore' : 'rock', x, y, 3);
     }
   }
-  // Wild ores in forests
   [
     [72, 6], [85, 9], [97, 5], [92, 46], [100, 62], [82, 72],
   ].forEach(([x, y]) => addRes('iron_ore', x, y, 4));
 
-  // Treasure chests in remote scenic spots
   [
     [6, 76], [104, 6], [104, 77], [48, 5], [89, 22], [10, 6],
   ].forEach(([x, y]) => {
@@ -480,7 +814,7 @@ export function buildWorldMap(): {
     });
   });
 
-  // 15. 8 Lively NPCs!
+  // 15. 8 Lively NPCs (No Missions — Village Life & Trading!)
   const npcs: NPC[] = [
     {
       id: 'npc_sari',
@@ -533,7 +867,7 @@ export function buildWorldMap(): {
     {
       id: 'npc_pakrt',
       name: 'Pak RT Darma',
-      roleTitle: 'Kepala Desa · Misi Sampingan',
+      roleTitle: 'Kepala Desa · Pemandu Petualangan',
       role: 'mayor',
       tx: 39,
       ty: 25,
@@ -542,7 +876,7 @@ export function buildWorldMap(): {
       x: 39 * TILE_SIZE,
       y: 25 * TILE_SIZE,
       dir: 'down',
-      greeting: 'Nikmati hidup di desa! Kalau mau tantangan tambahan, lihat papan misi sampingan.',
+      greeting: 'Selamat berpetualang Helio & Lune! Jelajahi rimba & sabana tanpa batas di luar desa!',
       colorShirt: '#7c3aed',
       colorHat: '#1e1b4b',
     },
@@ -558,7 +892,7 @@ export function buildWorldMap(): {
       x: 50 * TILE_SIZE,
       y: 28 * TILE_SIZE,
       dir: 'left',
-      greeting: 'Lapar setelah bekerja? Beli makanan hangat atau setor pesanan masakan!',
+      greeting: 'Lapar setelah menjelajah? Beli makanan hangat atau setor pesanan masakan!',
       colorShirt: '#e11d48',
       colorHat: '#ffffff',
     },
@@ -612,9 +946,8 @@ export function buildWorldMap(): {
     },
   ];
 
-  // 16. Habitat-Accurate Wildlife!
+  // 16. Habitat-Accurate Wildlife in Base Map
   const animals: Animal[] = [
-    // MEADOW HABITAT: Rabbits & Wild Chickens around southern & western meadows
     ...[
       [16, 56], [23, 60], [31, 58], [28, 66], [12, 63], [35, 67],
     ].map(([tx, ty], i) => ({
@@ -655,7 +988,6 @@ export function buildWorldMap(): {
       homeX: tx * TILE_SIZE,
       homeY: ty * TILE_SIZE,
     })),
-    // NORTHERN PINE FOREST HABITAT: Deer & Forest Rabbits
     ...[
       [22, 8], [30, 6], [48, 7], [68, 9], [84, 7], [96, 10],
     ].map(([tx, ty], i) => ({
@@ -676,7 +1008,6 @@ export function buildWorldMap(): {
       homeX: tx * TILE_SIZE,
       homeY: ty * TILE_SIZE,
     })),
-    // SAVANNA HABITAT: Sheep, Cows & Friendly Giraffes
     ...[
       [72, 22], [80, 24], [88, 20], [95, 26], [83, 34],
     ].map(([tx, ty], i) => ({
@@ -717,7 +1048,6 @@ export function buildWorldMap(): {
       homeX: tx * TILE_SIZE,
       homeY: ty * TILE_SIZE,
     })),
-    // DEEP SOUTH-EAST FOREST HABITAT: Wild Boars
     ...[
       [81, 46], [90, 52], [97, 60], [84, 67], [95, 73], [73, 74],
     ].map(([tx, ty], i) => ({
@@ -738,7 +1068,6 @@ export function buildWorldMap(): {
       homeX: tx * TILE_SIZE,
       homeY: ty * TILE_SIZE,
     })),
-    // Friendly Giraffes in Savanna Reserve
     {
       id: 'ani_giraffe_1',
       kind: 'giraffe',
@@ -779,76 +1108,6 @@ export function buildWorldMap(): {
     },
   ];
 
-  // 17. Side Quests (Misi Sampingan)
-  const quests: QuestObjective[] = [
-    {
-      id: 'q_farm_1',
-      title: 'Panen Kebun Sendiri',
-      category: 'bertani',
-      description: 'Panen 5 hasil kebun menggunakan Cangkul untuk dijual atau dimasak.',
-      target: 5,
-      current: 0,
-      rewardCoins: 100,
-      completed: false,
-      claimed: false,
-    },
-    {
-      id: 'q_fish_1',
-      title: 'Tangkapan Danau',
-      category: 'memancing',
-      description: 'Pancing 4 ikan di sungai atau dermaga danau selatan.',
-      target: 4,
-      current: 0,
-      rewardCoins: 120,
-      completed: false,
-      claimed: false,
-    },
-    {
-      id: 'q_hunt_1',
-      title: 'Berburu dengan Tombak',
-      category: 'berburu',
-      description: 'Berburu 4 hewan liar di habitat Hutan Utara atau Sabana.',
-      target: 4,
-      current: 0,
-      rewardCoins: 140,
-      completed: false,
-      claimed: false,
-    },
-    {
-      id: 'q_tame_1',
-      title: 'Peternak Baru',
-      category: 'ternak',
-      description: 'Bangun kandang dari kayu dan jinakkan 2 hewan liar dengan Wortel.',
-      target: 2,
-      current: 0,
-      rewardCoins: 180,
-      completed: false,
-      claimed: false,
-    },
-    {
-      id: 'q_house_1',
-      title: 'Renovasi Rumah Nyaman',
-      category: 'rumah',
-      description: 'Renovasi rumah awal hingga mencapai Tahap 4.',
-      target: 4,
-      current: 1,
-      rewardCoins: 350,
-      completed: false,
-      claimed: false,
-    },
-    {
-      id: 'q_money_1',
-      title: 'Tabungan Harian',
-      category: 'uang',
-      description: 'Kumpulkan penghasilan gabungan hingga 1.500 Koin.',
-      target: 1500,
-      current: 300,
-      rewardCoins: 300,
-      completed: false,
-      claimed: false,
-    },
-  ];
-
   return {
     tiles,
     solidMap,
@@ -862,7 +1121,6 @@ export function buildWorldMap(): {
     lamps,
     npcs,
     animals,
-    quests,
     houses,
   };
 }

@@ -52,7 +52,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
             </div>
           </div>
           <div className="text-[11px] text-slate-400">
-            Status: {hasPartnerJoined ? 'Pemain 2 sudah bergabung' : 'Menunggu Pemain 2 memindai / masuk'}
+            Status: {hasPartnerJoined ? 'Partner sudah terhubung online!' : 'Menunggu partner memindai QR / buka link'}
           </div>
         </div>
 

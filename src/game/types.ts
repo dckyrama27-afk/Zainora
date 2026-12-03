@@ -292,19 +292,7 @@ export interface ToolUpgrades {
   hammerLevel: number;
 }
 
-export interface QuestObjective {
-  id: string;
-  title: string;
-  category: 'bertani' | 'berburu' | 'memancing' | 'memperbaiki' | 'uang' | 'rumah' | 'ternak';
-  description: string;
-  target: number;
-  current: number;
-  rewardCoins: number;
-  completed: boolean;
-  claimed: boolean;
-}
-
-export type GameScreenState = 'AUTH_LOBBY' | 'WORLD_CREATOR' | 'PLAYING' | 'PAUSED';
+export type GameScreenState = 'LOBBY' | 'PLAYING' | 'PAUSED';
 export type CameraMode = 'auto_split' | 'always_split';
 export type CameraZoomMode = 'luas' | 'normal';
 
@@ -315,63 +303,7 @@ export interface GameNotification {
   timestamp: number;
 }
 
-export interface LocalUserProfile {
-  uid: string;
-  displayName: string;
-  email?: string;
-}
-
-export interface WorldSavedPayload {
-  p1Name?: string;
-  p2Name?: string;
-  crops: Array<{
-    id: string;
-    tilled: boolean;
-    watered: boolean;
-    seedId: string | null;
-    progress: number;
-    stage: number;
-  }>;
-  repairedIds: string[];
-  builtPlotIds: string[];
-  tamedAnimalIds: string[];
-  house: {
-    stage: number;
-    contribWood: number;
-    contribStone: number;
-    contribIron: number;
-    contribCoins: number;
-  };
-  p1Coins: number;
-  p2Coins: number;
-  p1Earned: number;
-  p2Earned: number;
-  p1Inventory: Record<string, number>;
-  p2Inventory: Record<string, number>;
-  p1Upgrades: ToolUpgrades;
-  p2Upgrades: ToolUpgrades;
-  quests: Array<{ id: string; current: number; completed: boolean; claimed: boolean }>;
-  lastSavedBy: string;
-}
-
-export interface SavedWorldRecord {
-  id: string;
-  name: string;
-  mode: WorldMode;
-  ownerId: string;
-  guestId: string;
-  memberIds: string[];
-  inviteCode: string;
-  dayCount: number;
-  timeOfDay: number;
-  weather: WeatherType;
-  houseStage: number;
-  savedState: WorldSavedPayload;
-  updatedAtMs?: number;
-}
-
 export interface LivePlayerSync {
-  uid: string;
   slot: 1 | 2;
   name: string;
   x: number;
@@ -379,7 +311,31 @@ export interface LivePlayerSync {
   dir: Direction;
   walkFrame: number;
   tool: ToolType;
-  coins: number;
+  selectedSeed: ItemId;
   energy: number;
   hunger: number;
+  waterLevel: number;
+  swingTimer: number;
+  fishing: FishingState;
+}
+
+export interface WorldSyncSnapshot {
+  p1Name: string;
+  p2Name: string;
+  dayCount: number;
+  timeOfDay: number;
+  weather: WeatherType;
+  house: SharedHouse;
+  repairedIds: string[];
+  builtPlotIds: string[];
+  crops: Array<{
+    id: string;
+    tx: number;
+    ty: number;
+    tilled: boolean;
+    watered: boolean;
+    seedId: ItemId | null;
+    progress: number;
+    stage: 0 | 1 | 2 | 3;
+  }>;
 }

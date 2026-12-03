@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CloudRain, Compass, HardDrive, Sun } from 'lucide-react';
+import { CloudRain, Compass, Play, Sun, Wifi } from 'lucide-react';
 import { AuthAndLobby, GAME_ICON_SRC } from './components/AuthAndLobby';
 import { CookingEatModal } from './components/CookingEatModal';
 import { GameCanvas, HudSnapshot, VirtualInputState, WorldRefState } from './components/GameCanvas';
@@ -18,38 +18,36 @@ import {
   GameScreenState,
   ItemId,
   LivePlayerSync,
-  LocalUserProfile,
   NPC,
   Player,
-  QuestObjective,
-  SavedWorldRecord,
   ShopOffer,
   ToolType,
   ToolUpgrades,
   WorldMode,
-  WorldSavedPayload,
+  WorldSyncSnapshot,
 } from './game/types';
 import { buildWorldMap, TILE_SIZE } from './game/worldData';
 import {
-  clearUserProfile,
-  createLocalWorld,
-  deleteLocalWorld,
-  exportWorldToJson,
-  getStoredProfile,
-  importWorldFromJson,
-  joinWorldByInviteCode,
-  listMyWorlds,
-  pushLivePlayerState,
-  renameWorldCharacters,
-  saveUserProfile,
-  saveWorldToLocal,
-  subscribeWorldUpdates,
+  createGuestSession,
+  createHostSession,
+  generateRoomCode,
+  OnlineRoomSession,
+  RoomEventPayload,
 } from './services/worldService';
+
+const DEFAULT_INVENTORY: Partial<Record<ItemId, number>> = {
+  seed_carrot: 5,
+  seed_wheat: 3,
+  crop_carrot: 2,
+  wood: 4,
+  stone: 2,
+  food_bread: 2,
+};
 
 function createInitialPlayer(id: 1 | 2, name?: string): Player {
   return {
     id,
-    name: name || (id === 1 ? 'Raka' : 'Nadia'),
+    name: name || (id === 1 ? 'Helio' : 'Lune'),
     x: (id === 1 ? 39 : 41) * TILE_SIZE,
     y: 37 * TILE_SIZE,
     vx: 0,
@@ -83,34 +81,34 @@ function createInitialPlayer(id: 1 | 2, name?: string): Player {
   };
 }
 
-function createInitialWorld(): { world: WorldRefState; quests: QuestObjective[] } {
+function createInitialWorld(p1Name = 'Helio', p2Name = 'Lune'): WorldRefState {
   const map = buildWorldMap();
   return {
-    world: {
-      tiles: map.tiles,
-      solidMap: map.solidMap,
-      cropPlots: map.cropPlots,
-      resources: map.resources,
-      repairSites: map.repairSites,
-      buildPlots: map.buildPlots,
-      sharedHouse: map.sharedHouse,
-      signposts: map.signposts,
-      fences: map.fences,
-      lamps: map.lamps,
-      npcs: map.npcs,
-      animals: map.animals,
-      houses: map.houses,
-      p1: createInitialPlayer(1),
-      p2: createInitialPlayer(2),
-      projectiles: [],
-      particles: [],
-      floatingTexts: [],
-      timeOfDay: 0.16,
-      dayCount: 1,
-      weather: 'cerah',
-      weatherTimer: 50,
-    },
-    quests: map.quests,
+    tiles: map.tiles,
+    solidMap: map.solidMap,
+    loadedChunks: new Set<string>(),
+    chunkTiles: new Map(),
+    solidOverrides: new Map<string, boolean>(),
+    cropPlots: map.cropPlots,
+    resources: map.resources,
+    repairSites: map.repairSites,
+    buildPlots: map.buildPlots,
+    sharedHouse: map.sharedHouse,
+    signposts: map.signposts,
+    fences: map.fences,
+    lamps: map.lamps,
+    npcs: map.npcs,
+    animals: map.animals,
+    houses: map.houses,
+    p1: createInitialPlayer(1, p1Name),
+    p2: createInitialPlayer(2, p2Name),
+    projectiles: [],
+    particles: [],
+    floatingTexts: [],
+    timeOfDay: 0.16,
+    dayCount: 1,
+    weather: 'cerah',
+    weatherTimer: 50,
   };
 }
 
@@ -122,25 +120,25 @@ function formatTimePhase(tod: number): string {
 }
 
 export default function App() {
-  const initDataRef = useRef(createInitialWorld());
-  const worldRef = useRef<WorldRefState>(initDataRef.current.world);
+  const worldRef = useRef<WorldRefState>(createInitialWorld());
   const remotePartnerRef = useRef<LivePlayerSync | null>(null);
+  const roomSessionRef = useRef<OnlineRoomSession | null>(null);
   const virtualMoveRef = useRef<VirtualInputState>({ dx: 0, dy: 0 });
   const canvasActionsRef = useRef<{
     triggerAction: (slot: 1 | 2, interactOnly?: boolean) => void;
     cycleTool: (slot: 1 | 2) => void;
   } | null>(null);
 
-  // Local Profile & Saved World Lobby state
-  const [user, setUser] = useState<LocalUserProfile | null>(() => getStoredProfile());
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [savedWorlds, setSavedWorlds] = useState<SavedWorldRecord[]>(() => listMyWorlds());
-  const [currentWorld, setCurrentWorld] = useState<SavedWorldRecord | null>(null);
-  const [savingWorld, setSavingWorld] = useState(false);
+  // Screen & Online Room state (zero save data, zero missions)
+  const [screenState, setScreenState] = useState<GameScreenState>('LOBBY');
+  const [roomMode, setRoomMode] = useState<WorldMode>('solo');
+  const [roomCode, setRoomCode] = useState('');
+  const [localSlot, setLocalSlot] = useState<1 | 2>(1);
+  const [hasRemotePartner, setHasRemotePartner] = useState(false);
+  const [connectingOnline, setConnectingOnline] = useState(false);
+  const [lobbyError, setLobbyError] = useState<string | null>(null);
   const [showInviteModal, setShowInviteModal] = useState(false);
 
-  // Screen & Layout Mode
-  const [screenState, setScreenState] = useState<GameScreenState>('AUTH_LOBBY');
   const [cameraMode, setCameraMode] = useState<CameraMode>('auto_split');
   const [cameraZoom, setCameraZoom] = useState<CameraZoomMode>('luas');
   const [p2AutoBot, setP2AutoBot] = useState(false);
@@ -150,27 +148,11 @@ export default function App() {
   const [viewport, setViewport] = useState({ w: window.innerWidth, h: window.innerHeight });
   const [isTouchDevice, setIsTouchDevice] = useState(false);
 
-  // Individual Economy & Inventories (P1 & P2 punya penghasilan masing-masing!)
+  // Individual Economy & Inventories (P1 & P2 punya dompet dan tas masing-masing)
   const [p1Coins, setP1Coins] = useState(150);
   const [p2Coins, setP2Coins] = useState(150);
-  const [p1Earned, setP1Earned] = useState(150);
-  const [p2Earned, setP2Earned] = useState(150);
-  const [p1Inventory, setP1Inventory] = useState<Partial<Record<ItemId, number>>>({
-    seed_carrot: 5,
-    seed_wheat: 3,
-    crop_carrot: 2,
-    wood: 4,
-    stone: 2,
-    food_bread: 2,
-  });
-  const [p2Inventory, setP2Inventory] = useState<Partial<Record<ItemId, number>>>({
-    seed_carrot: 5,
-    seed_wheat: 3,
-    crop_carrot: 2,
-    wood: 4,
-    stone: 2,
-    food_bread: 2,
-  });
+  const [p1Inventory, setP1Inventory] = useState<Partial<Record<ItemId, number>>>({ ...DEFAULT_INVENTORY });
+  const [p2Inventory, setP2Inventory] = useState<Partial<Record<ItemId, number>>>({ ...DEFAULT_INVENTORY });
   const [p1Upgrades, setP1Upgrades] = useState<ToolUpgrades>({
     hoeLevel: 1,
     rodLevel: 1,
@@ -183,14 +165,13 @@ export default function App() {
     spearLevel: 1,
     hammerLevel: 1,
   });
-  const [quests, setQuests] = useState<QuestObjective[]>(initDataRef.current.quests);
 
   // UI Modals & Drawers
   const [activeNpcP1, setActiveNpcP1] = useState<NPC | null>(null);
   const [activeNpcP2, setActiveNpcP2] = useState<NPC | null>(null);
   const [houseModalPlayer, setHouseModalPlayer] = useState<1 | 2 | null>(null);
   const [cookingModalPlayer, setCookingModalPlayer] = useState<1 | 2 | null>(null);
-  const [drawerTab, setDrawerTab] = useState<'missions' | 'map' | 'bag' | null>(null);
+  const [drawerTab, setDrawerTab] = useState<'map' | 'bag' | null>(null);
   const [notifications, setNotifications] = useState<GameNotification[]>([]);
 
   const [hudSnap, setHudSnap] = useState<HudSnapshot>({
@@ -210,8 +191,8 @@ export default function App() {
     p2Fishing: null,
     p1Pos: { tx: 39, ty: 37 },
     p2Pos: { tx: 41, ty: 37 },
-    zoneNameP1: 'Halaman Rumah & Kandang',
-    zoneNameP2: 'Halaman Rumah & Kandang',
+    zoneNameP1: 'Halaman Rumah Helio & Lune',
+    zoneNameP2: 'Halaman Rumah Helio & Lune',
     tamedCount: 0,
     builtIds: [],
     repairedIds: [],
@@ -239,10 +220,16 @@ export default function App() {
     return () => window.removeEventListener('resize', checkTouch);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      roomSessionRef.current?.close();
+    };
+  }, []);
+
   const isMobile = isTouchDevice || Math.min(viewport.w, viewport.h) < 768;
   const isRotatedLandscape = isMobile && screenState === 'PLAYING' && viewport.h > viewport.w;
 
-  const tryLockHorizontal = async () => {
+  const tryLockHorizontal = useCallback(async () => {
     if (!isMobile) return;
     try {
       const orient = screen.orientation as ScreenOrientation & {
@@ -254,7 +241,7 @@ export default function App() {
     } catch {
       // Fallback CSS auto-horizontal rotation handles portrait mobile browsers smoothly
     }
-  };
+  }, [isMobile]);
 
   const notify = useCallback(
     (text: string, tone: 'gold' | 'green' | 'rose' | 'sky' = 'gold') => {
@@ -267,394 +254,270 @@ export default function App() {
     []
   );
 
-  // Sync saved world list whenever profile changes
-  useEffect(() => {
-    if (user) {
-      setSavedWorlds(listMyWorlds());
-    } else {
-      setCurrentWorld(null);
-      setScreenState('AUTH_LOBBY');
-    }
-  }, [user]);
+  const resetSessionEconomy = useCallback((p1Name: string, p2Name: string) => {
+    worldRef.current = createInitialWorld(p1Name, p2Name);
+    remotePartnerRef.current = null;
+    setP1Coins(150);
+    setP2Coins(150);
+    setP1Inventory({ ...DEFAULT_INVENTORY });
+    setP2Inventory({ ...DEFAULT_INVENTORY });
+    setP1Upgrades({ hoeLevel: 1, rodLevel: 1, spearLevel: 1, hammerLevel: 1 });
+    setP2Upgrades({ hoeLevel: 1, rodLevel: 1, spearLevel: 1, hammerLevel: 1 });
+    setActiveNpcP1(null);
+    setActiveNpcP2(null);
+    setHouseModalPlayer(null);
+    setCookingModalPlayer(null);
+    setDrawerTab(null);
+  }, []);
 
-  const handleLocalLogin = (displayName: string, email?: string) => {
-    setAuthError(null);
-    tryLockHorizontal();
-    const profile = saveUserProfile(displayName, email);
-    setUser(profile);
-    setSavedWorlds(listMyWorlds());
-  };
-
-  const handleSignOut = () => {
-    clearUserProfile();
-    setUser(null);
-    setCurrentWorld(null);
-    setScreenState('AUTH_LOBBY');
-  };
-
-  const buildSavedPayload = useCallback((): WorldSavedPayload => {
+  const buildWorldSnapshot = useCallback((): WorldSyncSnapshot => {
     const w = worldRef.current;
     return {
       p1Name: w.p1.name,
       p2Name: w.p2.name,
+      dayCount: w.dayCount,
+      timeOfDay: w.timeOfDay,
+      weather: w.weather,
+      house: { ...w.sharedHouse },
+      repairedIds: w.repairSites.filter((s) => s.repaired).map((s) => s.id),
+      builtPlotIds: w.buildPlots.filter((b) => b.built).map((b) => b.id),
       crops: w.cropPlots.map((c) => ({
         id: c.id,
+        tx: c.tx,
+        ty: c.ty,
         tilled: c.tilled,
         watered: c.watered,
         seedId: c.seedId,
         progress: Math.round(c.progress),
         stage: c.stage,
       })),
-      repairedIds: w.repairSites.filter((s) => s.repaired).map((s) => s.id),
-      builtPlotIds: w.buildPlots.filter((b) => b.built).map((b) => b.id),
-      tamedAnimalIds: w.animals.filter((a) => a.tamed).map((a) => a.id),
-      house: {
-        stage: w.sharedHouse.stage,
-        contribWood: w.sharedHouse.contribWood,
-        contribStone: w.sharedHouse.contribStone,
-        contribIron: w.sharedHouse.contribIron,
-        contribCoins: w.sharedHouse.contribCoins,
-      },
-      p1Coins,
-      p2Coins,
-      p1Earned,
-      p2Earned,
-      p1Inventory: p1Inventory as Record<string, number>,
-      p2Inventory: p2Inventory as Record<string, number>,
-      p1Upgrades,
-      p2Upgrades,
-      quests: quests.map((q) => ({
-        id: q.id,
-        current: q.current,
-        completed: q.completed,
-        claimed: q.claimed,
-      })),
-      lastSavedBy: user?.displayName || 'Pemain',
     };
-  }, [p1Coins, p2Coins, p1Earned, p2Earned, p1Inventory, p2Inventory, p1Upgrades, p2Upgrades, quests, user]);
-
-  const applySavedWorld = useCallback((record: SavedWorldRecord) => {
-    const fresh = createInitialWorld();
-    const w = fresh.world;
-    const s = record.savedState;
-
-    w.dayCount = record.dayCount || 1;
-    w.timeOfDay = record.timeOfDay ?? 0.16;
-    w.weather = record.weather || 'cerah';
-
-    if (s) {
-      if (s.p1Name) w.p1.name = s.p1Name;
-      if (s.p2Name) w.p2.name = s.p2Name;
-      if (Array.isArray(s.crops)) {
-        const cropMap = new Map(s.crops.map((c) => [c.id, c]));
-        for (const plot of w.cropPlots) {
-          const savedPlot = cropMap.get(plot.id);
-          if (savedPlot) {
-            plot.tilled = savedPlot.tilled;
-            plot.watered = savedPlot.watered;
-            plot.seedId = savedPlot.seedId as ItemId | null;
-            plot.progress = savedPlot.progress;
-            plot.stage = savedPlot.stage as 0 | 1 | 2 | 3;
-          }
-        }
-      }
-
-      if (Array.isArray(s.repairedIds)) {
-        for (const site of w.repairSites) {
-          if (s.repairedIds.includes(site.id)) {
-            site.repaired = true;
-            site.progress = 100;
-            if (site.kind === 'bridge') {
-              for (let y = 29; y <= 30; y++) {
-                for (let x = 58; x <= 63; x++) {
-                  w.tiles[y][x] = 'bridge_ok';
-                  w.solidMap[y][x] = false;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (Array.isArray(s.builtPlotIds)) {
-        for (const bp of w.buildPlots) {
-          if (s.builtPlotIds.includes(bp.id)) {
-            bp.built = true;
-            bp.progress = 100;
-            for (let y = bp.ty; y < bp.ty + bp.heightTiles - 1; y++) {
-              for (let x = bp.tx; x < bp.tx + bp.widthTiles; x++) {
-                w.solidMap[y][x] = true;
-              }
-            }
-          }
-        }
-      }
-
-      if (Array.isArray(s.tamedAnimalIds)) {
-        const coopPlot = w.buildPlots.find((bp) => bp.id === 'build_coop');
-        const barnPlot = w.buildPlots.find((bp) => bp.id === 'build_barn');
-        for (const a of w.animals) {
-          if (s.tamedAnimalIds.includes(a.id)) {
-            a.tamed = true;
-            a.friendly = true;
-            a.habitat = 'village_pen';
-            a.produceTimer = 16;
-            const isSmall = a.kind === 'rabbit' || a.kind === 'chicken';
-            const pen = isSmall ? coopPlot : barnPlot;
-            const penX = pen ? (pen.tx + pen.widthTiles / 2) * TILE_SIZE : (isSmall ? 35 : 46) * TILE_SIZE;
-            const penY = pen ? (pen.ty + pen.heightTiles + 0.3) * TILE_SIZE : 40 * TILE_SIZE;
-            a.homeX = penX;
-            a.homeY = penY;
-            a.x = penX + (Math.random() - 0.5) * 24;
-            a.y = penY + (Math.random() - 0.5) * 18;
-          }
-        }
-      }
-
-      if (s.house) {
-        w.sharedHouse.stage = Math.max(1, s.house.stage || 1);
-        w.sharedHouse.contribWood = s.house.contribWood || 0;
-        w.sharedHouse.contribStone = s.house.contribStone || 0;
-        w.sharedHouse.contribIron = s.house.contribIron || 0;
-        w.sharedHouse.contribCoins = s.house.contribCoins || 0;
-      }
-
-      setP1Coins(s.p1Coins ?? 150);
-      setP2Coins(s.p2Coins ?? 150);
-      setP1Earned(s.p1Earned ?? 150);
-      setP2Earned(s.p2Earned ?? 150);
-      setP1Inventory((s.p1Inventory || {}) as Partial<Record<ItemId, number>>);
-      setP2Inventory((s.p2Inventory || {}) as Partial<Record<ItemId, number>>);
-
-      const fixUpg = (raw?: Partial<ToolUpgrades> & { bowLevel?: number }): ToolUpgrades => ({
-        hoeLevel: raw?.hoeLevel ?? 1,
-        rodLevel: raw?.rodLevel ?? 1,
-        spearLevel: raw?.spearLevel ?? raw?.bowLevel ?? 1,
-        hammerLevel: raw?.hammerLevel ?? 1,
-      });
-      setP1Upgrades(fixUpg(s.p1Upgrades));
-      setP2Upgrades(fixUpg(s.p2Upgrades));
-
-      if (Array.isArray(s.quests)) {
-        const qMap = new Map(s.quests.map((q) => [q.id, q]));
-        setQuests(
-          fresh.quests.map((q) => {
-            const sq = qMap.get(q.id);
-            return sq ? { ...q, ...sq } : q;
-          })
-        );
-      } else {
-        setQuests(fresh.quests);
-      }
-    }
-
-    worldRef.current = w;
-    setCurrentWorld(record);
-    setActiveNpcP1(null);
-    setActiveNpcP2(null);
-    setHouseModalPlayer(null);
-    setCookingModalPlayer(null);
-    setDrawerTab(null);
-    setScreenState('PLAYING');
-    tryLockHorizontal();
   }, []);
 
-  const handleCreateWorld = (
-    name: string,
-    mode: WorldMode,
-    p1Name: string,
-    p2Name: string
-  ) => {
-    if (!user) return;
-    setAuthError(null);
-    try {
-      const fresh = createInitialWorld();
-      fresh.world.p1.name = p1Name.trim().slice(0, 24) || 'Pemain 1';
-      fresh.world.p2.name = p2Name.trim().slice(0, 24) || 'Pemain 2';
-      worldRef.current = fresh.world;
-      const initialState: WorldSavedPayload = {
-        p1Name: fresh.world.p1.name,
-        p2Name: fresh.world.p2.name,
-        crops: fresh.world.cropPlots.map((c) => ({
-          id: c.id,
-          tilled: c.tilled,
-          watered: c.watered,
-          seedId: c.seedId,
-          progress: Math.round(c.progress),
-          stage: c.stage,
-        })),
-        repairedIds: [],
-        builtPlotIds: [],
-        tamedAnimalIds: [],
-        house: { stage: 1, contribWood: 0, contribStone: 0, contribIron: 0, contribCoins: 0 },
-        p1Coins: 150,
-        p2Coins: 150,
-        p1Earned: 150,
-        p2Earned: 150,
-        p1Inventory: { seed_carrot: 5, seed_wheat: 3, crop_carrot: 2, wood: 4, stone: 2, food_bread: 2 },
-        p2Inventory: { seed_carrot: 5, seed_wheat: 3, crop_carrot: 2, wood: 4, stone: 2, food_bread: 2 },
-        p1Upgrades: { hoeLevel: 1, rodLevel: 1, spearLevel: 1, hammerLevel: 1 },
-        p2Upgrades: { hoeLevel: 1, rodLevel: 1, spearLevel: 1, hammerLevel: 1 },
-        quests: fresh.quests.map((q) => ({
-          id: q.id,
-          current: q.current,
-          completed: q.completed,
-          claimed: q.claimed,
-        })),
-        lastSavedBy: user.displayName || 'Pemain',
-      };
-      const created = createLocalWorld(user, name, mode, initialState);
-      setSavedWorlds(listMyWorlds());
-      applySavedWorld(created);
-      if (mode === 'coop') {
-        setShowInviteModal(true);
+  const applyWorldSnapshot = useCallback((snap: WorldSyncSnapshot) => {
+    const w = worldRef.current;
+    if (snap.p1Name) w.p1.name = snap.p1Name;
+    if (snap.p2Name) w.p2.name = snap.p2Name;
+    w.dayCount = snap.dayCount || 1;
+    w.timeOfDay = snap.timeOfDay ?? 0.16;
+    w.weather = snap.weather || 'cerah';
+    w.sharedHouse = { ...snap.house };
+
+    for (const site of w.repairSites) {
+      if (snap.repairedIds.includes(site.id)) {
+        site.repaired = true;
+        site.progress = 100;
+        if (site.kind === 'bridge') {
+          for (let y = 29; y <= 30; y++) {
+            for (let x = 58; x <= 63; x++) {
+              w.tiles[y][x] = 'bridge_ok';
+              w.solidMap[y][x] = false;
+            }
+          }
+        }
       }
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Gagal membuat dunia.');
     }
-  };
 
-  const handleJoinWorld = (code: string) => {
-    if (!user) return;
-    setAuthError(null);
-    try {
-      const joined = joinWorldByInviteCode(user, code);
-      setSavedWorlds(listMyWorlds());
-      applySavedWorld(joined);
-      notify(`Berhasil bergabung ke ${joined.name}!`, 'green');
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Gagal bergabung ke dunia.');
-    }
-  };
-
-  const handleRenameCharacters = (worldId: string, p1Name: string, p2Name: string) => {
-    const updated = renameWorldCharacters(worldId, p1Name, p2Name);
-    if (!updated) return;
-    setSavedWorlds(listMyWorlds());
-    if (currentWorld?.id === worldId) {
-      setCurrentWorld(updated);
-      worldRef.current.p1.name = updated.savedState.p1Name || worldRef.current.p1.name;
-      worldRef.current.p2.name = updated.savedState.p2Name || worldRef.current.p2.name;
-    }
-    notify('Nama karakter diperbarui!', 'green');
-  };
-
-  const handleDeleteWorld = (w: SavedWorldRecord) => {
-    deleteLocalWorld(w.id);
-    setSavedWorlds(listMyWorlds());
-    if (currentWorld?.id === w.id) {
-      setCurrentWorld(null);
-    }
-  };
-
-  const handleExportWorld = (record: SavedWorldRecord) => {
-    const json = exportWorldToJson(record);
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    const safeName = record.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    link.download = `desa-harmoni-${safeName || 'save'}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    notify('File save (.json) berhasil diunduh!', 'green');
-  };
-
-  const handleImportWorld = async (file: File) => {
-    if (!user) return;
-    setAuthError(null);
-    try {
-      const text = await file.text();
-      const imported = importWorldFromJson(text, user);
-      setSavedWorlds(listMyWorlds());
-      notify(`Dunia "${imported.name}" berhasil dimuat dari file!`, 'green');
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Gagal memuat file save.');
-    }
-  };
-
-  const handleSaveWorldNow = useCallback(
-    (silent = false) => {
-      if (!currentWorld) return;
-      if (!silent) setSavingWorld(true);
-      try {
-        const w = worldRef.current;
-        const saved = saveWorldToLocal(currentWorld.id, {
-          name: currentWorld.name,
-          dayCount: w.dayCount,
-          timeOfDay: w.timeOfDay,
-          weather: w.weather,
-          houseStage: w.sharedHouse.stage,
-          savedState: buildSavedPayload(),
-        });
-        if (saved) {
-          setCurrentWorld(saved);
-          setSavedWorlds(listMyWorlds());
+    for (const bp of w.buildPlots) {
+      if (snap.builtPlotIds.includes(bp.id)) {
+        bp.built = true;
+        bp.progress = 100;
+        for (let y = bp.ty; y < bp.ty + bp.heightTiles - 1; y++) {
+          for (let x = bp.tx; x < bp.tx + bp.widthTiles; x++) {
+            w.solidMap[y][x] = true;
+          }
         }
-        if (!silent) {
-          sound.playCoin();
-          notify('Progres dunia tersimpan di perangkat!', 'green');
+      }
+    }
+
+    const byId = new Map(w.cropPlots.map((p) => [p.id, p]));
+    for (const c of snap.crops) {
+      const existing = byId.get(c.id);
+      if (existing) {
+        existing.tilled = c.tilled;
+        existing.watered = c.watered;
+        existing.seedId = c.seedId;
+        existing.progress = c.progress;
+        existing.stage = c.stage;
+      } else {
+        w.cropPlots.push({ ...c });
+      }
+    }
+  }, []);
+
+  const handleIncomingRoomEvent = useCallback(
+    (evt: RoomEventPayload) => {
+      const w = worldRef.current;
+      if (evt.type === 'guest_hello') {
+        if (evt.p2Name) {
+          w.p2.name = evt.p2Name.slice(0, 24);
+          notify(`${w.p2.name} bergabung ke petualangan!`, 'green');
         }
-      } catch (err) {
-        if (!silent) {
-          notify(err instanceof Error ? err.message : 'Gagal menyimpan dunia.', 'rose');
+      } else if (evt.type === 'house_update') {
+        w.sharedHouse = { ...evt.house };
+      } else if (evt.type === 'repair_done') {
+        const site = w.repairSites.find((s) => s.id === evt.siteId);
+        if (site && !site.repaired) {
+          site.repaired = true;
+          site.progress = 100;
+          if (site.kind === 'bridge') {
+            for (let y = 29; y <= 30; y++) {
+              for (let x = 58; x <= 63; x++) {
+                w.tiles[y][x] = 'bridge_ok';
+                w.solidMap[y][x] = false;
+              }
+            }
+          }
+          notify(`${site.name} telah diperbaiki!`, 'gold');
         }
-      } finally {
-        if (!silent) setSavingWorld(false);
+      } else if (evt.type === 'build_done') {
+        const bp = w.buildPlots.find((b) => b.id === evt.plotId);
+        if (bp && !bp.built) {
+          bp.built = true;
+          bp.progress = 100;
+          for (let y = bp.ty; y < bp.ty + bp.heightTiles - 1; y++) {
+            for (let x = bp.tx; x < bp.tx + bp.widthTiles; x++) {
+              w.solidMap[y][x] = true;
+            }
+          }
+          notify(`${bp.name} selesai dibangun!`, 'green');
+        }
+      } else if (evt.type === 'rest_day') {
+        w.dayCount = evt.dayCount;
+        w.timeOfDay = evt.timeOfDay;
+        w.weather = evt.weather;
+        w.p1.energy = 100;
+        w.p2.energy = 100;
+        w.p1.hunger = Math.max(60, w.p1.hunger);
+        w.p2.hunger = Math.max(60, w.p2.hunger);
+        notify(`Memasuki Hari ke-${w.dayCount}!`, 'sky');
+      } else if (evt.type === 'gift_coins') {
+        if (evt.fromId === 1) {
+          setP1Coins((c) => Math.max(0, c - evt.amount));
+          setP2Coins((c) => c + evt.amount);
+        } else {
+          setP2Coins((c) => Math.max(0, c - evt.amount));
+          setP1Coins((c) => c + evt.amount);
+        }
+      } else if (evt.type === 'crop_update') {
+        const existing = w.cropPlots.find((p) => p.id === evt.crop.id);
+        if (existing) {
+          existing.tilled = evt.crop.tilled;
+          existing.watered = evt.crop.watered;
+          existing.seedId = evt.crop.seedId as ItemId | null;
+          existing.progress = evt.crop.progress;
+          existing.stage = evt.crop.stage;
+        } else {
+          w.cropPlots.push({
+            ...evt.crop,
+            seedId: evt.crop.seedId as ItemId | null,
+          });
+        }
       }
     },
-    [currentWorld, buildSavedPayload, notify]
+    [notify]
   );
 
-  // Auto-save every 20s while playing
-  useEffect(() => {
-    if (screenState !== 'PLAYING' || !currentWorld) return;
-    const id = setInterval(() => {
-      handleSaveWorldNow(true);
-    }, 20000);
-    return () => clearInterval(id);
-  }, [screenState, currentWorld, handleSaveWorldNow]);
+  const handleStartAdventure = (mode: WorldMode, rawP1: string, rawP2: string) => {
+    setLobbyError(null);
+    roomSessionRef.current?.close();
+    roomSessionRef.current = null;
 
-  // Real-time BroadcastChannel sync for 2-Tab Browser Co-op
-  const localSlot: 1 | 2 =
-    currentWorld && user && currentWorld.ownerId !== user.uid ? 2 : 1;
-  const hasRemotePartner = Boolean(
-    currentWorld && currentWorld.mode === 'coop' && currentWorld.guestId !== ''
-  );
+    const p1Name = rawP1.trim().slice(0, 24) || 'Helio';
+    const p2Name = rawP2.trim().slice(0, 24) || 'Lune';
+    resetSessionEconomy(p1Name, p2Name);
 
-  useEffect(() => {
-    if (!currentWorld || screenState !== 'PLAYING') return;
-    const unsub = subscribeWorldUpdates(
-      currentWorld.id,
-      (updatedWorld) => {
-        setCurrentWorld((prev) => (prev ? { ...prev, ...updatedWorld } : updatedWorld));
-        const sh = updatedWorld.savedState?.house;
-        if (sh && sh.stage >= worldRef.current.sharedHouse.stage) {
-          worldRef.current.sharedHouse.stage = Math.max(1, sh.stage);
-          worldRef.current.sharedHouse.contribWood = sh.contribWood;
-          worldRef.current.sharedHouse.contribStone = sh.contribStone;
-          worldRef.current.sharedHouse.contribIron = sh.contribIron;
-          worldRef.current.sharedHouse.contribCoins = sh.contribCoins;
-        }
+    setRoomMode(mode);
+    setLocalSlot(1);
+    setHasRemotePartner(false);
+
+    if (mode === 'coop') {
+      const code = generateRoomCode();
+      setRoomCode(code);
+      const session = createHostSession(code, {
+        onPartnerJoined: () => {
+          setHasRemotePartner(true);
+          session.sendSnapshot(buildWorldSnapshot());
+          notify('Partner online terhubung ke room!', 'green');
+        },
+        onPartnerDisconnected: () => {
+          setHasRemotePartner(false);
+          remotePartnerRef.current = null;
+          notify('Partner online terputus.', 'rose');
+        },
+        onPartnerPlayer: (p) => {
+          remotePartnerRef.current = p;
+        },
+        onEvent: handleIncomingRoomEvent,
+        onError: (msg) => {
+          notify(msg, 'rose');
+        },
+      });
+      roomSessionRef.current = session;
+      setShowInviteModal(true);
+    } else {
+      setRoomCode('');
+      setShowInviteModal(false);
+    }
+
+    setScreenState('PLAYING');
+    tryLockHorizontal();
+  };
+
+  const handleJoinOnline = (rawCode: string, rawP2Name: string) => {
+    const cleanCode = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!cleanCode) {
+      setLobbyError('Masukkan kode undangan terlebih dahulu.');
+      return;
+    }
+
+    setLobbyError(null);
+    setConnectingOnline(true);
+    roomSessionRef.current?.close();
+    roomSessionRef.current = null;
+
+    const p2Name = rawP2Name.trim().slice(0, 24) || 'Lune';
+    resetSessionEconomy('Helio', p2Name);
+
+    const session = createGuestSession(cleanCode, {
+      onConnected: () => {
+        setConnectingOnline(false);
+        setRoomMode('coop');
+        setRoomCode(cleanCode);
+        setLocalSlot(2);
+        setHasRemotePartner(true);
+        setShowInviteModal(false);
+        session.sendEvent({ type: 'guest_hello', p2Name });
+        setScreenState('PLAYING');
+        tryLockHorizontal();
+        notify(`Terhubung ke room ${cleanCode} sebagai ${p2Name}!`, 'green');
       },
-      (players) => {
-        const partnerSlot = localSlot === 1 ? players.p2 : players.p1;
-        if (partnerSlot) {
-          remotePartnerRef.current = partnerSlot;
-        }
-      }
-    );
-    return () => unsub();
-  }, [currentWorld?.id, screenState, localSlot]);
+      onDisconnected: () => {
+        setHasRemotePartner(false);
+        remotePartnerRef.current = null;
+        notify('Koneksi ke Host terputus.', 'rose');
+      },
+      onSnapshot: (snap) => {
+        applyWorldSnapshot(snap);
+        worldRef.current.p2.name = p2Name;
+      },
+      onPartnerPlayer: (p) => {
+        remotePartnerRef.current = p;
+      },
+      onEvent: handleIncomingRoomEvent,
+      onError: (msg) => {
+        setConnectingOnline(false);
+        setLobbyError(msg);
+      },
+    });
+    roomSessionRef.current = session;
+  };
 
   const handlePushLocalState = useCallback(
     (slot: 1 | 2) => {
-      if (!currentWorld || !user || currentWorld.mode !== 'coop') return;
+      if (!roomSessionRef.current || !hasRemotePartner) return;
       const p = slot === 1 ? worldRef.current.p1 : worldRef.current.p2;
-      pushLivePlayerState(currentWorld.id, slot === 1 ? 'p1' : 'p2', {
-        uid: user.uid,
+      roomSessionRef.current.sendPlayer({
         slot,
         name: p.name,
         x: p.x,
@@ -662,31 +525,20 @@ export default function App() {
         dir: p.dir,
         walkFrame: p.walkFrame,
         tool: p.tool,
-        coins: slot === 1 ? p1Coins : p2Coins,
+        selectedSeed: p.selectedSeed,
         energy: p.energy,
         hunger: p.hunger,
+        waterLevel: p.waterLevel,
+        swingTimer: p.swingTimer,
+        fishing: { ...p.fishing },
       });
     },
-    [currentWorld, user, p1Coins, p2Coins]
+    [hasRemotePartner]
   );
 
-  const updateQuestProgress = useCallback(
-    (category: QuestObjective['category'], amount: number, absoluteValue?: number) => {
-      setQuests((prev) =>
-        prev.map((q) => {
-          if (q.category !== category || q.claimed) return q;
-          const nextVal =
-            absoluteValue !== undefined ? Math.max(q.current, absoluteValue) : q.current + amount;
-          const completed = nextVal >= q.target;
-          if (completed && !q.completed) {
-            notify(`Misi sampingan selesai: ${q.title}!`, 'green');
-          }
-          return { ...q, current: nextVal, completed };
-        })
-      );
-    },
-    [notify]
-  );
+  const handleRoomEvent = useCallback((evt: RoomEventPayload) => {
+    roomSessionRef.current?.sendEvent(evt);
+  }, []);
 
   const addItem = useCallback((playerId: 1 | 2, id: ItemId, qty: number) => {
     const setter = playerId === 1 ? setP1Inventory : setP2Inventory;
@@ -709,24 +561,14 @@ export default function App() {
     (playerId: 1 | 2, amount: number, sourceLabel?: string) => {
       if (playerId === 1) {
         setP1Coins((c) => c + amount);
-        setP1Earned((e) => {
-          const nextE = e + amount;
-          updateQuestProgress('uang', amount, nextE + p2Earned);
-          return nextE;
-        });
       } else {
         setP2Coins((c) => c + amount);
-        setP2Earned((e) => {
-          const nextE = e + amount;
-          updateQuestProgress('uang', amount, p1Earned + nextE);
-          return nextE;
-        });
       }
       if (sourceLabel) {
         notify(`P${playerId} +${amount} Koin (${sourceLabel})`, 'gold');
       }
     },
-    [notify, updateQuestProgress, p1Earned, p2Earned]
+    [notify]
   );
 
   const handleEatFood = (playerId: 1 | 2, itemId: ItemId) => {
@@ -870,10 +712,10 @@ export default function App() {
       h.contribIron = 0;
       h.contribCoins = 0;
       sound.playRepairComplete();
-      updateQuestProgress('rumah', 1, h.stage);
       notify(`Rumah Bersama naik ke Tahap ${h.stage}/4!`, 'gold');
-      handleSaveWorldNow(true);
     }
+
+    handleRoomEvent({ type: 'house_update', house: { ...h } });
   };
 
   const handleRestAtHome = () => {
@@ -892,10 +734,16 @@ export default function App() {
       earnCoins(2, 65, 'Lapak Jualan Pagi');
     }
 
+    handleRoomEvent({
+      type: 'rest_day',
+      dayCount: w.dayCount,
+      timeOfDay: w.timeOfDay,
+      weather: w.weather,
+    });
+
     sound.playQuestClaim();
     setHouseModalPlayer(null);
     notify(`Selamat pagi! Memasuki Hari ke-${w.dayCount} dengan energi penuh.`, 'green');
-    handleSaveWorldNow(true);
   };
 
   const handleGiftCoins = (fromId: 1 | 2, amount: number) => {
@@ -904,25 +752,16 @@ export default function App() {
     if (fromId === 1 && p1Coins >= amount) {
       setP1Coins((c) => c - amount);
       setP2Coins((c) => c + amount);
+      handleRoomEvent({ type: 'gift_coins', fromId, amount });
       sound.playCoin();
       notify(`${p1Label} mengirim ${amount} Koin ke ${p2Label}`, 'gold');
     } else if (fromId === 2 && p2Coins >= amount) {
       setP2Coins((c) => c - amount);
       setP1Coins((c) => c + amount);
+      handleRoomEvent({ type: 'gift_coins', fromId, amount });
       sound.playCoin();
       notify(`${p2Label} mengirim ${amount} Koin ke ${p1Label}`, 'gold');
     }
-  };
-
-  const handleClaimQuest = (questId: string) => {
-    const target = quests.find((q) => q.id === questId);
-    if (!target || !target.completed || target.claimed) return;
-    setQuests((prev) =>
-      prev.map((q) => (q.id === questId ? { ...q, claimed: true } : q))
-    );
-    sound.playQuestClaim();
-    earnCoins(1, target.rewardCoins, `Bonus ${target.title}`);
-    earnCoins(2, target.rewardCoins);
   };
 
   const handleOpenNpc = useCallback((playerId: 1 | 2, npc: NPC) => {
@@ -933,6 +772,14 @@ export default function App() {
   const toggleMute = () => {
     sound.muted = !muted;
     setMuted(!muted);
+  };
+
+  const handleExitToLobby = () => {
+    roomSessionRef.current?.close();
+    roomSessionRef.current = null;
+    setHasRemotePartner(false);
+    setShowInviteModal(false);
+    setScreenState('LOBBY');
   };
 
   useEffect(() => {
@@ -959,9 +806,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showInviteModal, cookingModalPlayer, houseModalPlayer, drawerTab, activeNpcP1, activeNpcP2, screenState]);
-
-  const claimableCount = quests.filter((q) => q.completed && !q.claimed).length;
+  }, [showInviteModal, cookingModalPlayer, houseModalPlayer, drawerTab, activeNpcP1, activeNpcP2, screenState, localSlot]);
 
   const shellStyle: React.CSSProperties = isRotatedLandscape
     ? {
@@ -988,10 +833,10 @@ export default function App() {
           <img
             src={GAME_ICON_SRC}
             alt="Ikon Desa Harmoni"
-            className="w-7 h-7 rounded-md object-cover object-top border border-amber-400/50 shrink-0"
+            className="h-9 w-auto object-contain rounded border border-amber-400/50 shrink-0 bg-slate-950"
           />
           <span className="font-display text-base font-bold tracking-tight text-white whitespace-nowrap truncate max-w-[160px] sm:max-w-none">
-            {currentWorld ? currentWorld.name : 'Desa Harmoni'}
+            Desa Harmoni
           </span>
         </div>
 
@@ -1010,20 +855,13 @@ export default function App() {
           >
             Tas
           </button>
-          <button
-            type="button"
-            onClick={() => setDrawerTab('missions')}
-            className="hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {claimableCount > 0 ? `Misi Sampingan (${claimableCount})` : 'Misi Sampingan'}
-          </button>
-          {currentWorld?.mode === 'coop' && (
+          {roomMode === 'coop' && roomCode && (
             <button
               type="button"
               onClick={() => setShowInviteModal(true)}
               className="text-amber-300 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Undang ({currentWorld.inviteCode})
+              Undang ({roomCode})
             </button>
           )}
           <button
@@ -1052,19 +890,9 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
-          {currentWorld && (
-            <button
-              type="button"
-              disabled={savingWorld}
-              onClick={() => handleSaveWorldNow(false)}
-              className="px-3 py-1.5 text-xs font-semibold text-emerald-950 bg-emerald-400 hover:bg-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {savingWorld ? 'Menyimpan...' : 'Simpan'}
-            </button>
-          )}
           <button
             type="button"
-            onClick={() => setScreenState('WORLD_CREATOR')}
+            onClick={handleExitToLobby}
             className="px-3 py-1.5 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Lobi
@@ -1092,13 +920,13 @@ export default function App() {
           onAddItem={addItem}
           onConsumeItem={consumeItem}
           onEarnCoins={earnCoins}
-          onUpdateQuestProgress={updateQuestProgress}
           onOpenNpc={handleOpenNpc}
           onOpenHouseModal={(pid) => setHouseModalPlayer(pid)}
           onOpenCookingModal={(pid) => setCookingModalPlayer(pid)}
           onHudSync={setHudSnap}
           onNotify={notify}
           onPushLocalState={handlePushLocalState}
+          onRoomEvent={handleRoomEvent}
         />
 
         {/* Zone, Day-Night & Weather Indicator (Top Left) */}
@@ -1130,7 +958,7 @@ export default function App() {
               <>
                 <span className="text-slate-500">·</span>
                 <span className="text-sky-300 flex items-center gap-1">
-                  <HardDrive className="w-3 h-3" /> 2 Tab Aktif
+                  <Wifi className="w-3 h-3" /> 2P Online
                 </span>
               </>
             )}
@@ -1162,7 +990,7 @@ export default function App() {
             upgrades={p1Upgrades}
             onTrade={(offer) => handleNpcTrade(1, offer)}
             onSellAllCropsAndFish={() => handleSellAllForPlayer(1)}
-            onOpenMissions={() => setDrawerTab('missions')}
+            onOpenMap={() => setDrawerTab('map')}
             onClose={() => setActiveNpcP1(null)}
           />
         )}
@@ -1176,7 +1004,7 @@ export default function App() {
             upgrades={p2Upgrades}
             onTrade={(offer) => handleNpcTrade(2, offer)}
             onSellAllCropsAndFish={() => handleSellAllForPlayer(2)}
-            onOpenMissions={() => setDrawerTab('missions')}
+            onOpenMap={() => setDrawerTab('map')}
             onClose={() => setActiveNpcP2(null)}
           />
         )}
@@ -1277,11 +1105,11 @@ export default function App() {
         />
       )}
 
-      {showInviteModal && currentWorld && (
+      {showInviteModal && roomCode && (
         <InviteModal
-          worldName={currentWorld.name}
-          inviteCode={currentWorld.inviteCode}
-          hasPartnerJoined={currentWorld.guestId !== ''}
+          worldName={`Petualangan ${worldRef.current.p1.name} & ${worldRef.current.p2.name}`}
+          inviteCode={roomCode}
+          hasPartnerJoined={hasRemotePartner}
           onClose={() => setShowInviteModal(false)}
         />
       )}
@@ -1289,7 +1117,6 @@ export default function App() {
       {drawerTab && (
         <MissionDrawer
           initialTab={drawerTab}
-          quests={quests}
           p1Name={worldRef.current.p1.name}
           p2Name={worldRef.current.p2.name}
           p1Coins={p1Coins}
@@ -1303,29 +1130,48 @@ export default function App() {
           sharedHouse={worldRef.current.sharedHouse}
           p1Pos={hudSnap.p1Pos}
           p2Pos={hudSnap.p2Pos}
-          onClaimQuest={handleClaimQuest}
+          focusSlot={localSlot}
           onClose={() => setDrawerTab(null)}
         />
       )}
 
-      {/* Local Profile / World Creator Lobby Overlay */}
-      {(!user || screenState === 'AUTH_LOBBY' || screenState === 'WORLD_CREATOR' || screenState === 'PAUSED') && (
+      {/* Pause Overlay */}
+      {screenState === 'PAUSED' && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-w-xs w-full p-5 space-y-3 text-center">
+            <h3 className="text-base font-bold text-white">Permainan Dijeda</h3>
+            <p className="text-xs text-slate-400">
+              {worldRef.current.p1.name} & {worldRef.current.p2.name} · Hari ke-{hudSnap.dayCount}
+            </p>
+            <button
+              type="button"
+              onClick={() => setScreenState('PLAYING')}
+              className="w-full py-2.5 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Play className="w-4 h-4" />
+              <span>Lanjutkan Petualangan</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExitToLobby}
+              className="w-full py-2 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs cursor-pointer"
+            >
+              Kembali ke Lobi
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Lobby Overlay */}
+      {screenState === 'LOBBY' && (
         <AuthAndLobby
-          user={user}
-          worlds={savedWorlds}
           initialJoinCode={initialJoinCode}
           p2AutoBot={p2AutoBot}
           onToggleBot={setP2AutoBot}
-          onLocalLogin={handleLocalLogin}
-          onSignOut={handleSignOut}
-          onCreateWorld={handleCreateWorld}
-          onJoinWorld={handleJoinWorld}
-          onSelectWorld={applySavedWorld}
-          onRenameCharacters={handleRenameCharacters}
-          onDeleteWorld={handleDeleteWorld}
-          onExportWorld={handleExportWorld}
-          onImportWorld={handleImportWorld}
-          errorMessage={authError}
+          onStartAdventure={handleStartAdventure}
+          onJoinOnline={handleJoinOnline}
+          connectingOnline={connectingOnline}
+          errorMessage={lobbyError}
         />
       )}
     </div>

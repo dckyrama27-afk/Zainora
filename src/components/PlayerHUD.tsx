@@ -164,7 +164,7 @@ interface NpcShopDrawerProps {
   upgrades: ToolUpgrades;
   onTrade: (offer: ShopOffer) => void;
   onSellAllCropsAndFish: () => void;
-  onOpenMissions: () => void;
+  onOpenMap: () => void;
   onClose: () => void;
 }
 
@@ -177,7 +177,7 @@ export const NpcShopDrawer: React.FC<NpcShopDrawerProps> = ({
   upgrades,
   onTrade,
   onSellAllCropsAndFish,
-  onOpenMissions,
+  onOpenMap,
   onClose,
 }) => {
   const offers = getNpcOffers(npc.role, upgrades);
@@ -225,18 +225,18 @@ export const NpcShopDrawer: React.FC<NpcShopDrawerProps> = ({
       {npc.role === 'mayor' ? (
         <div className="p-4 space-y-3">
           <p className="text-xs text-slate-300 leading-relaxed">
-            Jalani kehidupan desa dengan bertani, memancing, berburu dengan tombak, memelihara
-            hewan liar, dan membangun tempat baru dari hasil kayu. Misi bersifat sampingan!
+            Jalani petualangan bebas bersama di desa paten maupun rimba luas tanpa batas! Bertani,
+            memancing, berburu dengan tombak, menjinakkan hewan liar, dan bangun rumah bersama.
           </p>
           <button
             type="button"
             onClick={() => {
               onClose();
-              onOpenMissions();
+              onOpenMap();
             }}
             className="w-full py-2 px-4 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs cursor-pointer"
           >
-            Buka Misi Sampingan & Peta Desa
+            Buka Peta & Panduan Desa
           </button>
         </div>
       ) : (

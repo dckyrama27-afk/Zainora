@@ -23,7 +23,6 @@ import {
   Particle,
   Player,
   Projectile,
-  QuestObjective,
   RepairSite,
   ResourceNode,
   SharedHouse,
@@ -33,11 +32,22 @@ import {
   ToolUpgrades,
   WeatherType,
 } from '../game/types';
-import { getZoneName, MAP_COLS, MAP_ROWS, TILE_SIZE } from '../game/worldData';
+import {
+  CHUNK_SIZE,
+  generateProceduralChunk,
+  getProceduralTile,
+  getZoneName,
+  isInBaseMap,
+  TILE_SIZE,
+} from '../game/worldData';
+import { RoomEventPayload } from '../services/worldService';
 
 export interface WorldRefState {
   tiles: TileType[][];
   solidMap: boolean[][];
+  loadedChunks: Set<string>;
+  chunkTiles: Map<string, TileType[]>;
+  solidOverrides: Map<string, boolean>;
   cropPlots: CropPlot[];
   resources: ResourceNode[];
   repairSites: RepairSite[];
@@ -115,13 +125,13 @@ interface GameCanvasProps {
   onAddItem: (playerId: 1 | 2, id: ItemId, qty: number) => void;
   onConsumeItem: (playerId: 1 | 2, id: ItemId, qty: number) => boolean;
   onEarnCoins: (playerId: 1 | 2, amount: number, sourceLabel?: string) => void;
-  onUpdateQuestProgress: (category: QuestObjective['category'], amount: number, absoluteValue?: number) => void;
   onOpenNpc: (playerId: 1 | 2, npc: NPC) => void;
   onOpenHouseModal: (playerId: 1 | 2) => void;
   onOpenCookingModal: (playerId: 1 | 2) => void;
   onHudSync: (snap: HudSnapshot) => void;
   onNotify: (text: string, tone?: 'gold' | 'green' | 'rose' | 'sky') => void;
   onPushLocalState: (slot: 1 | 2) => void;
+  onRoomEvent?: (evt: RoomEventPayload) => void;
 }
 
 const ANIMAL_LABELS: Record<AnimalKind, string> = {
@@ -154,13 +164,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   onAddItem,
   onConsumeItem,
   onEarnCoins,
-  onUpdateQuestProgress,
   onOpenNpc,
   onOpenHouseModal,
   onOpenCookingModal,
   onHudSync,
   onNotify,
   onPushLocalState,
+  onRoomEvent,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const keysRef = useRef<Set<string>>(new Set());
@@ -179,13 +189,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     onAddItem,
     onConsumeItem,
     onEarnCoins,
-    onUpdateQuestProgress,
     onOpenNpc,
     onOpenHouseModal,
     onOpenCookingModal,
     onHudSync,
     onNotify,
     onPushLocalState,
+    onRoomEvent,
   });
 
   propsRef.current = {
@@ -202,14 +212,88 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     onAddItem,
     onConsumeItem,
     onEarnCoins,
-    onUpdateQuestProgress,
     onOpenNpc,
     onOpenHouseModal,
     onOpenCookingModal,
     onHudSync,
     onNotify,
     onPushLocalState,
+    onRoomEvent,
   };
+
+  function ensureChunkAtTile(tx: number, ty: number) {
+    if (isInBaseMap(tx, ty)) return;
+    const w = worldRef.current;
+    const cx = Math.floor(tx / CHUNK_SIZE);
+    const cy = Math.floor(ty / CHUNK_SIZE);
+    const key = `${cx},${cy}`;
+    if (w.loadedChunks.has(key)) return;
+    w.loadedChunks.add(key);
+
+    const gen = generateProceduralChunk(cx, cy);
+    w.chunkTiles.set(key, gen.tiles);
+    for (const r of gen.resources) {
+      w.resources.push(r);
+      if (r.kind !== 'coin_chest') {
+        w.solidOverrides.set(`${r.tx},${r.ty}`, true);
+      }
+    }
+    for (const a of gen.animals) {
+      w.animals.push(a);
+    }
+  }
+
+  function getTileAt(tx: number, ty: number): TileType {
+    const w = worldRef.current;
+    if (isInBaseMap(tx, ty)) {
+      return w.tiles[ty][tx];
+    }
+    ensureChunkAtTile(tx, ty);
+    const cx = Math.floor(tx / CHUNK_SIZE);
+    const cy = Math.floor(ty / CHUNK_SIZE);
+    const lx = ((tx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const ly = ((ty % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const chunk = w.chunkTiles.get(`${cx},${cy}`);
+    if (chunk) return chunk[ly * CHUNK_SIZE + lx];
+    return getProceduralTile(tx, ty);
+  }
+
+  function isSolidAt(tx: number, ty: number): boolean {
+    const w = worldRef.current;
+    if (isInBaseMap(tx, ty)) {
+      return w.solidMap[ty][tx];
+    }
+    ensureChunkAtTile(tx, ty);
+    const ov = w.solidOverrides.get(`${tx},${ty}`);
+    if (ov !== undefined) return ov;
+    const t = getTileAt(tx, ty);
+    return t === 'water' || t === 'deep_water';
+  }
+
+  function setSolidAt(tx: number, ty: number, solid: boolean) {
+    const w = worldRef.current;
+    if (isInBaseMap(tx, ty)) {
+      w.solidMap[ty][tx] = solid;
+    } else {
+      w.solidOverrides.set(`${tx},${ty}`, solid);
+    }
+  }
+
+  function emitCropSync(plot: CropPlot) {
+    propsRef.current.onRoomEvent?.({
+      type: 'crop_update',
+      crop: {
+        id: plot.id,
+        tx: plot.tx,
+        ty: plot.ty,
+        tilled: plot.tilled,
+        watered: plot.watered,
+        seedId: plot.seedId,
+        progress: Math.round(plot.progress),
+        stage: plot.stage,
+      },
+    });
+  }
 
   function addFloatText(x: number, y: number, text: string, color = '#fef08a') {
     worldRef.current.floatingTexts.push({
@@ -340,7 +424,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   function awardHuntingLoot(owner: Player, a: Animal) {
     const pr = propsRef.current;
     owner.stats.animalsHunted += 1;
-    pr.onUpdateQuestProgress('berburu', 1);
 
     if (a.kind === 'rabbit') {
       pr.onAddItem(owner.id, 'meat_rabbit', 1);
@@ -404,7 +487,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         p.energy = gazeboBuilt
           ? Math.min(100, p.energy + 4)
           : Math.max(0, p.energy - 2);
-        pr.onUpdateQuestProgress('memancing', 1);
         spawnParticles(p.fishing.bobberX, p.fishing.bobberY, '#38bdf8', 12, 90);
         addFloatText(p.x + 16, p.y - 10, `+1 ${ITEMS[caught].name}!`, '#38bdf8');
       } else {
@@ -473,7 +555,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         spawnParticles(tameTarget.x + 16, tameTarget.y + 16, '#fde047', 12, 80);
 
         sound.playQuestClaim();
-        pr.onUpdateQuestProgress('ternak', 1);
         const label = ANIMAL_LABELS[tameTarget.kind];
         pr.onNotify(`${p.name} menjinakkan ${label} ke kandang desa!`, 'green');
         addFloatText(p.x + 16, p.y - 16, `${label} Dijinakkan!`, '#f472b6');
@@ -543,6 +624,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
         p.stats.structuresRepaired += 1;
         sound.playRepairComplete();
+        pr.onRoomEvent?.({ type: 'build_done', plotId: nearPlot.id });
         pr.onNotify(`${nearPlot.name} selesai dibangun! ${nearPlot.benefit}`, 'green');
         addFloatText(p.x + 16, p.y - 18, `${nearPlot.name} Jadi!`, '#4ade80');
       } else {
@@ -598,7 +680,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         p.stats.structuresRepaired += 1;
         sound.playRepairComplete();
         pr.onEarnCoins(p.id, repairSite.coinReward, `Perbaikan ${repairSite.name}`);
-        pr.onUpdateQuestProgress('memperbaiki', 1);
+        pr.onRoomEvent?.({ type: 'repair_done', siteId: repairSite.id });
         pr.onNotify(`${repairSite.name} selesai diperbaiki oleh ${p.name}!`, 'gold');
         addFloatText(p.x + 16, p.y - 18, `Selesai! +${repairSite.coinReward} Koin`, '#4ade80');
       } else {
@@ -622,7 +704,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       pr.onAddItem(p.id, cropId, yieldQty);
       p.stats.cropsHarvested += yieldQty;
       p.energy = Math.max(0, p.energy - 2);
-      pr.onUpdateQuestProgress('bertani', yieldQty);
       sound.playCoin();
       spawnParticles(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE + 16, ITEMS[cropId].color, 10, 80);
       addFloatText(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE, `+${yieldQty} ${ITEMS[cropId].name}`, '#4ade80');
@@ -630,6 +711,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       plot.progress = 0;
       plot.stage = 0;
       plot.watered = false;
+      emitCropSync(plot);
       p.swingTimer = 0.2;
       p.actionCooldown = 0.2;
       return;
@@ -649,7 +731,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     // TOOL 1: CANGKUL (All-in-one: Till -> Plant Selected Seed -> Water -> Harvest)
     if (p.tool === 'hoe') {
       const fTile = getFacingTile(p, 1.0);
-      const tileType = w.tiles[fTile.ty]?.[fTile.tx];
+      const tileType = getTileAt(fTile.tx, fTile.ty);
       const wellRepaired = w.repairSites.find((s) => s.id === 'repair_well');
       const nearWell =
         wellRepaired &&
@@ -671,6 +753,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           sound.playHoe();
           spawnParticles(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE + 16, '#92400e', 7, 55);
           addFloatText(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE, 'Tanah dibajak', '#d6d3d1');
+          emitCropSync(plot);
         } else if (!plot.seedId) {
           let seedToUse: ItemId | null = null;
           if ((inv[p.selectedSeed] || 0) > 0) {
@@ -691,6 +774,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             sound.playSeed();
             spawnParticles(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE + 16, '#86efac', 6, 45);
             addFloatText(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE, `Tanam ${ITEMS[seedToUse].name}`, '#86efac');
+            emitCropSync(plot);
           }
         } else if (!plot.watered) {
           if (p.waterLevel <= 0) {
@@ -702,10 +786,34 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             sound.playWater();
             spawnParticles(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE + 16, '#60a5fa', 8, 60);
             addFloatText(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE, 'Disiram!', '#7dd3fc');
+            emitCropSync(plot);
           }
         } else {
           addFloatText(plot.tx * TILE_SIZE + 16, plot.ty * TILE_SIZE, 'Menunggu panen...', '#cbd5e1');
         }
+      } else if (
+        !isSolidAt(fTile.tx, fTile.ty) &&
+        (tileType === 'grass' ||
+          tileType === 'grass_flower' ||
+          tileType === 'farm_zone' ||
+          tileType === 'savanna_grass')
+      ) {
+        const newPlot: CropPlot = {
+          id: `plot_${fTile.tx}_${fTile.ty}`,
+          tx: fTile.tx,
+          ty: fTile.ty,
+          tilled: true,
+          watered: w.weather === 'hujan',
+          seedId: null,
+          progress: 0,
+          stage: 0,
+        };
+        w.cropPlots.push(newPlot);
+        p.energy = Math.max(0, p.energy - 2);
+        sound.playHoe();
+        spawnParticles(fTile.tx * TILE_SIZE + 16, fTile.ty * TILE_SIZE + 16, '#92400e', 7, 55);
+        addFloatText(fTile.tx * TILE_SIZE + 16, fTile.ty * TILE_SIZE, 'Lahan baru dibuka!', '#d6d3d1');
+        emitCropSync(newPlot);
       } else {
         sound.playHoe();
       }
@@ -717,8 +825,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     if (p.tool === 'rod') {
       const f1 = getFacingTile(p, 1.1);
       const f2 = getFacingTile(p, 1.7);
-      const t1 = w.tiles[f1.ty]?.[f1.tx];
-      const t2 = w.tiles[f2.ty]?.[f2.tx];
+      const t1 = getTileAt(f1.tx, f1.ty);
+      const t2 = getTileAt(f2.tx, f2.ty);
       const targetTile =
         t1 === 'water' || t1 === 'deep_water'
           ? f1
@@ -832,7 +940,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
         if (res.hp <= 0) {
           res.respawnTimer = 26;
-          w.solidMap[res.ty][res.tx] = false;
+          setSolidAt(res.tx, res.ty, false);
           if (res.kind === 'tree' || res.kind === 'pine_tree') {
             pr.onAddItem(p.id, 'wood', 2);
             addFloatText(res.tx * TILE_SIZE + 16, res.ty * TILE_SIZE, '+2 Kayu', '#fcd34d');
@@ -976,7 +1084,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const camP2 = { x: 40 * TILE_SIZE, y: 36 * TILE_SIZE };
 
     const canWalkTo = (nx: number, ny: number): boolean => {
-      const w = worldRef.current;
       const box = {
         left: nx + 6,
         right: nx + TILE_SIZE - 6,
@@ -992,8 +1099,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       for (const [cx, cy] of corners) {
         const tx = Math.floor(cx / TILE_SIZE);
         const ty = Math.floor(cy / TILE_SIZE);
-        if (tx < 0 || ty < 0 || tx >= MAP_COLS || ty >= MAP_ROWS) return false;
-        if (w.solidMap[ty][tx]) return false;
+        if (isSolidAt(tx, ty)) return false;
       }
       return true;
     };
@@ -1203,13 +1309,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
           const rp = remotePartnerRef.current;
           if (rp) {
+            remoteP.name = rp.name || remoteP.name;
             remoteP.x += (rp.x - remoteP.x) * Math.min(1, dt * 12);
             remoteP.y += (rp.y - remoteP.y) * Math.min(1, dt * 12);
             remoteP.dir = rp.dir;
             remoteP.walkFrame = rp.walkFrame;
             remoteP.tool = rp.tool;
+            remoteP.selectedSeed = rp.selectedSeed;
             remoteP.energy = rp.energy;
             remoteP.hunger = rp.hunger;
+            remoteP.waterLevel = rp.waterLevel;
+            remoteP.swingTimer = rp.swingTimer;
+            remoteP.fishing = rp.fishing;
           }
         } else {
           const k1x = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
@@ -1262,7 +1373,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             if (res.respawnTimer <= 0) {
               res.respawnTimer = 0;
               res.hp = res.maxHp;
-              w.solidMap[res.ty][res.tx] = true;
+              setSolidAt(res.tx, res.ty, true);
             }
           }
         }
@@ -1276,9 +1387,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
           const tx = Math.floor(proj.x / TILE_SIZE);
           const ty = Math.floor(proj.y / TILE_SIZE);
+          const projTile = getTileAt(tx, ty);
           const hitWall =
-            tx < 0 || ty < 0 || tx >= MAP_COLS || ty >= MAP_ROWS ||
-            (w.solidMap[ty][tx] && w.tiles[ty][tx] !== 'water' && w.tiles[ty][tx] !== 'deep_water');
+            isSolidAt(tx, ty) && projTile !== 'water' && projTile !== 'deep_water';
 
           let hitAnimal = false;
           for (let aIdx = w.animals.length - 1; aIdx >= 0; aIdx--) {
@@ -1421,16 +1532,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.fillRect(0, 0, cw, ch);
 
       const zoomScale = pr.cameraZoom === 'luas' ? 0.92 : 1.22;
-      const worldPxW = MAP_COLS * TILE_SIZE;
-      const worldPxH = MAP_ROWS * TILE_SIZE;
 
       const distPlayers = Math.hypot(w.p1.x - w.p2.x, w.p1.y - w.p2.y);
       const splitThreshold = Math.min((cw / zoomScale) * 0.45, 380);
       const isSplit = !pr.hasRemotePartner && (pr.cameraMode === 'always_split' || distPlayers > splitThreshold);
 
       const clampCam = (cx: number, cy: number, vwWorld: number, vhWorld: number) => ({
-        x: Math.max(0, Math.min(Math.max(0, worldPxW - vwWorld), cx - vwWorld / 2)),
-        y: Math.max(0, Math.min(Math.max(0, worldPxH - vhWorld), cy - vhWorld / 2)),
+        x: cx - vwWorld / 2,
+        y: cy - vhWorld / 2,
       });
 
       const isEveningOrNight = w.timeOfDay > 0.56 || w.timeOfDay < 0.08;
@@ -1475,23 +1584,24 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.scale(zoomScale, zoomScale);
         ctx.translate(Math.round(-camX), Math.round(-camY));
 
-        const startCol = Math.max(0, Math.floor(camX / TILE_SIZE) - 1);
-        const endCol = Math.min(MAP_COLS - 1, Math.ceil((camX + vwWorld) / TILE_SIZE) + 1);
-        const startRow = Math.max(0, Math.floor(camY / TILE_SIZE) - 1);
-        const endRow = Math.min(MAP_ROWS - 1, Math.ceil((camY + vhWorld) / TILE_SIZE) + 1);
+        const startCol = Math.floor(camX / TILE_SIZE) - 1;
+        const endCol = Math.ceil((camX + vwWorld) / TILE_SIZE) + 1;
+        const startRow = Math.floor(camY / TILE_SIZE) - 1;
+        const endRow = Math.ceil((camY + vhWorld) / TILE_SIZE) + 1;
 
-        // 1. Tiles, Blended Shorelines & Subtle Rain Ripples
+        // 1. Tiles, Blended Shorelines & Subtle Rain Ripples (Base Map + Unlimited Chunks)
         for (let ty = startRow; ty <= endRow; ty++) {
           for (let tx = startCol; tx <= endCol; tx++) {
-            const tile = w.tiles[ty][tx];
-            const sprite = getTileSprite(tile, (tx * 7 + ty * 13) % 5, waterFrame);
+            const tile = getTileAt(tx, ty);
+            const variant = Math.abs(tx * 7 + ty * 13) % 5;
+            const sprite = getTileSprite(tile, variant, waterFrame);
             const pxX = tx * TILE_SIZE;
             const pxY = ty * TILE_SIZE;
             ctx.drawImage(sprite, pxX, pxY, TILE_SIZE, TILE_SIZE);
 
             if (isWater(tile)) {
               const wave = 0.5 + 0.5 * Math.sin(now * 0.004 + tx * 0.8 + ty * 0.6);
-              if (ty > 0 && !isWater(w.tiles[ty - 1][tx])) {
+              if (!isWater(getTileAt(tx, ty - 1))) {
                 const g = ctx.createLinearGradient(pxX, pxY, pxX, pxY + 8);
                 g.addColorStop(0, 'rgba(253, 230, 138, 0.55)');
                 g.addColorStop(0.45, `rgba(224, 242, 254, ${(0.25 + wave * 0.25).toFixed(2)})`);
@@ -1499,7 +1609,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 ctx.fillStyle = g;
                 ctx.fillRect(pxX, pxY, TILE_SIZE, 8);
               }
-              if (ty < MAP_ROWS - 1 && !isWater(w.tiles[ty + 1][tx])) {
+              if (!isWater(getTileAt(tx, ty + 1))) {
                 const g = ctx.createLinearGradient(pxX, pxY + TILE_SIZE, pxX, pxY + TILE_SIZE - 8);
                 g.addColorStop(0, 'rgba(253, 230, 138, 0.55)');
                 g.addColorStop(0.45, `rgba(224, 242, 254, ${(0.25 + wave * 0.25).toFixed(2)})`);
@@ -1507,7 +1617,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 ctx.fillStyle = g;
                 ctx.fillRect(pxX, pxY + TILE_SIZE - 8, TILE_SIZE, 8);
               }
-              if (tx > 0 && !isWater(w.tiles[ty][tx - 1])) {
+              if (!isWater(getTileAt(tx - 1, ty))) {
                 const g = ctx.createLinearGradient(pxX, pxY, pxX + 8, pxY);
                 g.addColorStop(0, 'rgba(253, 230, 138, 0.5)');
                 g.addColorStop(0.45, `rgba(224, 242, 254, ${(0.22 + wave * 0.22).toFixed(2)})`);
@@ -1515,7 +1625,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 ctx.fillStyle = g;
                 ctx.fillRect(pxX, pxY, 8, TILE_SIZE);
               }
-              if (tx < MAP_COLS - 1 && !isWater(w.tiles[ty][tx + 1])) {
+              if (!isWater(getTileAt(tx + 1, ty))) {
                 const g = ctx.createLinearGradient(pxX + TILE_SIZE, pxY, pxX + TILE_SIZE - 8, pxY);
                 g.addColorStop(0, 'rgba(253, 230, 138, 0.5)');
                 g.addColorStop(0.45, `rgba(224, 242, 254, ${(0.22 + wave * 0.22).toFixed(2)})`);
@@ -1523,7 +1633,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 ctx.fillStyle = g;
                 ctx.fillRect(pxX + TILE_SIZE - 8, pxY, 8, TILE_SIZE);
               }
-            } else if (w.weather === 'hujan' && ((tx * 17 + ty * 31) % 19 === 0)) {
+            } else if (w.weather === 'hujan' && (Math.abs(tx * 17 + ty * 31) % 19 === 0)) {
               const ripplePhase = ((now * 0.003 + tx + ty) % 1);
               ctx.strokeStyle = `rgba(186, 230, 253, ${(0.35 * (1 - ripplePhase)).toFixed(2)})`;
               ctx.lineWidth = 1;
@@ -2504,12 +2614,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.stroke();
       }
 
-      // Corner Mini-Radar (keep crisp non-smoothed blocks)
+      // Corner Mini-Radar (Player-centered across Base Map + Unlimited World)
       if (pr.screenState === 'PLAYING' && cw >= 420 && ch >= 280) {
         ctx.imageSmoothingEnabled = false;
-        const radarScale = cw >= 800 ? 1.25 : 1.0;
-        const rw = Math.round(MAP_COLS * radarScale);
-        const rh = Math.round(MAP_ROWS * radarScale);
+        const focusP = pr.hasRemotePartner && pr.localControlSlot === 2 ? w.p2 : w.p1;
+        const focusTx = Math.floor((focusP.x + 16) / TILE_SIZE);
+        const focusTy = Math.floor((focusP.y + 16) / TILE_SIZE);
+        const radarCols = 84;
+        const radarRows = 63;
+        const originTx = focusTx - Math.floor(radarCols / 2);
+        const originTy = focusTy - Math.floor(radarRows / 2);
+
+        const radarScale = cw >= 800 ? 1.55 : 1.15;
+        const rw = Math.round(radarCols * radarScale);
+        const rh = Math.round(radarRows * radarScale);
         const rx = cw - rw - 12;
         const ry = 10;
 
@@ -2519,10 +2637,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.lineWidth = 1;
         ctx.strokeRect(rx - 3, ry - 3, rw + 6, rh + 6);
 
-        // Coarse sampled biomes on radar
-        for (let ty = 0; ty < MAP_ROWS; ty += 3) {
-          for (let tx = 0; tx < MAP_COLS; tx += 3) {
-            const t = w.tiles[ty][tx];
+        for (let sy = 0; sy < radarRows; sy += 3) {
+          for (let sx = 0; sx < radarCols; sx += 3) {
+            const tx = originTx + sx;
+            const ty = originTy + sy;
+            const t = isInBaseMap(tx, ty) ? w.tiles[ty][tx] : getProceduralTile(tx, ty);
             let col = '#4d8c3c';
             if (t === 'forest_grass') col = '#265322';
             else if (t === 'savanna_grass') col = '#9aa342';
@@ -2532,29 +2651,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             else if (t === 'farm_zone') col = '#65a30d';
             else if (t === 'bridge_broken') col = '#ef4444';
             ctx.fillStyle = col;
-            ctx.fillRect(rx + tx * radarScale, ry + ty * radarScale, 3.2 * radarScale, 3.2 * radarScale);
+            ctx.fillRect(rx + sx * radarScale, ry + sy * radarScale, 3.2 * radarScale, 3.2 * radarScale);
           }
         }
 
-        // Zone labels inside radar
-        ctx.font = 'bold 7px "Plus Jakarta Sans", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(255,255,255,0.8)';
-        ctx.fillText('HUTAN', rx + 30 * radarScale, ry + 10 * radarScale);
-        ctx.fillText('PASAR', rx + 41 * radarScale, ry + 26 * radarScale);
-        ctx.fillText('KEBUN', rx + 20 * radarScale, ry + 43 * radarScale);
-        ctx.fillText('DANAU', rx + 59 * radarScale, ry + 63 * radarScale);
-        ctx.fillText('SABANA', rx + 88 * radarScale, ry + 27 * radarScale);
-
-        // Home marker
+        // Home marker (clamped to radar edge if exploring far)
+        const homeDx = Math.max(0, Math.min(radarCols - 2, w.sharedHouse.tx - originTx));
+        const homeDy = Math.max(0, Math.min(radarRows - 2, w.sharedHouse.ty - originTy));
         ctx.fillStyle = '#fde047';
-        ctx.fillRect(rx + w.sharedHouse.tx * radarScale, ry + w.sharedHouse.ty * radarScale, 5, 4);
+        ctx.fillRect(rx + homeDx * radarScale - 2, ry + homeDy * radarScale - 2, 6, 5);
 
-        // Players
+        // Players on radar (clamped inside radar window)
+        const p1Dx = Math.max(0, Math.min(radarCols, w.p1.x / TILE_SIZE - originTx));
+        const p1Dy = Math.max(0, Math.min(radarRows, w.p1.y / TILE_SIZE - originTy));
+        const p2Dx = Math.max(0, Math.min(radarCols, w.p2.x / TILE_SIZE - originTx));
+        const p2Dy = Math.max(0, Math.min(radarRows, w.p2.y / TILE_SIZE - originTy));
         ctx.fillStyle = '#34d399';
-        ctx.fillRect(rx + (w.p1.x / TILE_SIZE) * radarScale - 2, ry + (w.p1.y / TILE_SIZE) * radarScale - 2, 5, 5);
+        ctx.fillRect(rx + p1Dx * radarScale - 2.5, ry + p1Dy * radarScale - 2.5, 5, 5);
         ctx.fillStyle = '#fb7185';
-        ctx.fillRect(rx + (w.p2.x / TILE_SIZE) * radarScale - 2, ry + (w.p2.y / TILE_SIZE) * radarScale - 2, 5, 5);
+        ctx.fillRect(rx + p2Dx * radarScale - 2.5, ry + p2Dy * radarScale - 2.5, 5, 5);
         ctx.imageSmoothingEnabled = true;
       }
 

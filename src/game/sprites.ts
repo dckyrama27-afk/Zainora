@@ -376,12 +376,12 @@ export function getCharacterSprite(
   px(ctx, 8, 28 + bob, 'rgba(0,0,0,0.14)', 16, 2);
 
   if (kind === 'p1') {
-    // Raka's dark backpack straps + chest shading
+    // Helio's dark backpack straps + chest shading
     px(ctx, 10, 18 + bob, '#1f2937', 2.5, 10);
     px(ctx, 19.5, 18 + bob, '#1f2937', 2.5, 10);
     px(ctx, 14, 21 + bob, 'rgba(255,255,255,0.08)', 4, 5);
   } else if (kind === 'p2') {
-    // Nadia's cream floral blouse + draped dusty-rose hijab chest fold
+    // Lune's cream floral blouse + draped dusty-rose hijab chest fold
     oval(ctx, 10, 23 + bob, 1.4, 1.4, '#c49b80');
     oval(ctx, 21, 25 + bob, 1.4, 1.4, '#c49b80');
     oval(ctx, 12, 27 + bob, 1.2, 1.2, '#d8b49b');
