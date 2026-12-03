@@ -20,6 +20,10 @@
   image-rendering: crisp-edges;
 }
 
+.semi-real-canvas {
+  image-rendering: auto;
+}
+
 /* Custom subtle scrollbars for drawers */
 ::-webkit-scrollbar {
   width: 6px;

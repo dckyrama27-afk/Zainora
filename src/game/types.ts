@@ -315,7 +315,15 @@ export interface GameNotification {
   timestamp: number;
 }
 
+export interface LocalUserProfile {
+  uid: string;
+  displayName: string;
+  email?: string;
+}
+
 export interface WorldSavedPayload {
+  p1Name?: string;
+  p2Name?: string;
   crops: Array<{
     id: string;
     tilled: boolean;

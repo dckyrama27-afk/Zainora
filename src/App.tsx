@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
-import { Cloud, CloudRain, Compass, Sun } from 'lucide-react';
-import { AuthAndLobby } from './components/AuthAndLobby';
+import { CloudRain, Compass, HardDrive, Sun } from 'lucide-react';
+import { AuthAndLobby, GAME_ICON_SRC } from './components/AuthAndLobby';
 import { CookingEatModal } from './components/CookingEatModal';
 import { GameCanvas, HudSnapshot, VirtualInputState, WorldRefState } from './components/GameCanvas';
 import { InviteModal } from './components/InviteModal';
@@ -9,7 +8,6 @@ import { MissionDrawer } from './components/MissionDrawer';
 import { MobileControls } from './components/MobileControls';
 import { NpcShopDrawer, PlayerBar } from './components/PlayerHUD';
 import { SharedHouseModal } from './components/SharedHouseModal';
-import { auth, googleProvider } from './firebase';
 import { sound } from './game/audio';
 import { HOUSE_STAGE_REQUIREMENTS, ITEMS } from './game/items';
 import {
@@ -20,6 +18,7 @@ import {
   GameScreenState,
   ItemId,
   LivePlayerSync,
+  LocalUserProfile,
   NPC,
   Player,
   QuestObjective,
@@ -32,14 +31,19 @@ import {
 } from './game/types';
 import { buildWorldMap, TILE_SIZE } from './game/worldData';
 import {
-  createCloudWorld,
-  deleteCloudWorld,
+  clearUserProfile,
+  createLocalWorld,
+  deleteLocalWorld,
+  exportWorldToJson,
+  getStoredProfile,
+  importWorldFromJson,
   joinWorldByInviteCode,
   listMyWorlds,
   pushLivePlayerState,
-  saveWorldToCloud,
+  renameWorldCharacters,
+  saveUserProfile,
+  saveWorldToLocal,
   subscribeWorldUpdates,
-  upsertUserProfile,
 } from './services/worldService';
 
 function createInitialPlayer(id: 1 | 2, name?: string): Player {
@@ -127,15 +131,12 @@ export default function App() {
     cycleTool: (slot: 1 | 2) => void;
   } | null>(null);
 
-  // Auth & Cloud World Lobby state
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
+  // Local Profile & Saved World Lobby state
+  const [user, setUser] = useState<LocalUserProfile | null>(() => getStoredProfile());
   const [authError, setAuthError] = useState<string | null>(null);
-  const [savedWorlds, setSavedWorlds] = useState<SavedWorldRecord[]>([]);
-  const [worldsLoading, setWorldsLoading] = useState(false);
+  const [savedWorlds, setSavedWorlds] = useState<SavedWorldRecord[]>(() => listMyWorlds());
   const [currentWorld, setCurrentWorld] = useState<SavedWorldRecord | null>(null);
-  const [savingCloud, setSavingCloud] = useState(false);
+  const [savingWorld, setSavingWorld] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
 
   // Screen & Layout Mode
@@ -266,51 +267,36 @@ export default function App() {
     []
   );
 
-  // Firebase Auth listener
+  // Sync saved world list whenever profile changes
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (u) => {
-      setUser(u);
-      setAuthReady(true);
-      if (u) {
-        try {
-          await upsertUserProfile(u);
-          setWorldsLoading(true);
-          const list = await listMyWorlds(u.uid);
-          setSavedWorlds(list);
-        } catch (err) {
-          setAuthError(err instanceof Error ? err.message : 'Gagal memuat profil & dunia.');
-        } finally {
-          setWorldsLoading(false);
-        }
-      } else {
-        setSavedWorlds([]);
-        setCurrentWorld(null);
-        setScreenState('AUTH_LOBBY');
-      }
-    });
-    return () => unsub();
-  }, []);
-
-  const handleGoogleLogin = async () => {
-    setAuthBusy(true);
-    setAuthError(null);
-    try {
-      await tryLockHorizontal();
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Login Gmail dibatalkan atau gagal.');
-    } finally {
-      setAuthBusy(false);
+    if (user) {
+      setSavedWorlds(listMyWorlds());
+    } else {
+      setCurrentWorld(null);
+      setScreenState('AUTH_LOBBY');
     }
+  }, [user]);
+
+  const handleLocalLogin = (displayName: string, email?: string) => {
+    setAuthError(null);
+    tryLockHorizontal();
+    const profile = saveUserProfile(displayName, email);
+    setUser(profile);
+    setSavedWorlds(listMyWorlds());
   };
 
-  const handleSignOut = async () => {
-    await signOut(auth);
+  const handleSignOut = () => {
+    clearUserProfile();
+    setUser(null);
+    setCurrentWorld(null);
+    setScreenState('AUTH_LOBBY');
   };
 
   const buildSavedPayload = useCallback((): WorldSavedPayload => {
     const w = worldRef.current;
     return {
+      p1Name: w.p1.name,
+      p2Name: w.p2.name,
       crops: w.cropPlots.map((c) => ({
         id: c.id,
         tilled: c.tilled,
@@ -357,6 +343,8 @@ export default function App() {
     w.weather = record.weather || 'cerah';
 
     if (s) {
+      if (s.p1Name) w.p1.name = s.p1Name;
+      if (s.p2Name) w.p2.name = s.p2Name;
       if (Array.isArray(s.crops)) {
         const cropMap = new Map(s.crops.map((c) => [c.id, c]));
         for (const plot of w.cropPlots) {
@@ -471,13 +459,22 @@ export default function App() {
     tryLockHorizontal();
   }, []);
 
-  const handleCreateWorld = async (name: string, mode: WorldMode) => {
+  const handleCreateWorld = (
+    name: string,
+    mode: WorldMode,
+    p1Name: string,
+    p2Name: string
+  ) => {
     if (!user) return;
     setAuthError(null);
     try {
       const fresh = createInitialWorld();
+      fresh.world.p1.name = p1Name.trim().slice(0, 24) || 'Pemain 1';
+      fresh.world.p2.name = p2Name.trim().slice(0, 24) || 'Pemain 2';
       worldRef.current = fresh.world;
       const initialState: WorldSavedPayload = {
+        p1Name: fresh.world.p1.name,
+        p2Name: fresh.world.p2.name,
         crops: fresh.world.cropPlots.map((c) => ({
           id: c.id,
           tilled: c.tilled,
@@ -506,8 +503,8 @@ export default function App() {
         })),
         lastSavedBy: user.displayName || 'Pemain',
       };
-      const created = await createCloudWorld(user, name, mode, initialState);
-      setSavedWorlds((prev) => [created, ...prev]);
+      const created = createLocalWorld(user, name, mode, initialState);
+      setSavedWorlds(listMyWorlds());
       applySavedWorld(created);
       if (mode === 'coop') {
         setShowInviteModal(true);
@@ -517,15 +514,12 @@ export default function App() {
     }
   };
 
-  const handleJoinWorld = async (code: string) => {
+  const handleJoinWorld = (code: string) => {
     if (!user) return;
     setAuthError(null);
     try {
-      const joined = await joinWorldByInviteCode(user, code);
-      setSavedWorlds((prev) => {
-        const filtered = prev.filter((w) => w.id !== joined.id);
-        return [joined, ...filtered];
-      });
+      const joined = joinWorldByInviteCode(user, code);
+      setSavedWorlds(listMyWorlds());
       applySavedWorld(joined);
       notify(`Berhasil bergabung ke ${joined.name}!`, 'green');
     } catch (err) {
@@ -533,22 +527,61 @@ export default function App() {
     }
   };
 
-  const handleDeleteWorld = async (w: SavedWorldRecord) => {
+  const handleRenameCharacters = (worldId: string, p1Name: string, p2Name: string) => {
+    const updated = renameWorldCharacters(worldId, p1Name, p2Name);
+    if (!updated) return;
+    setSavedWorlds(listMyWorlds());
+    if (currentWorld?.id === worldId) {
+      setCurrentWorld(updated);
+      worldRef.current.p1.name = updated.savedState.p1Name || worldRef.current.p1.name;
+      worldRef.current.p2.name = updated.savedState.p2Name || worldRef.current.p2.name;
+    }
+    notify('Nama karakter diperbarui!', 'green');
+  };
+
+  const handleDeleteWorld = (w: SavedWorldRecord) => {
+    deleteLocalWorld(w.id);
+    setSavedWorlds(listMyWorlds());
+    if (currentWorld?.id === w.id) {
+      setCurrentWorld(null);
+    }
+  };
+
+  const handleExportWorld = (record: SavedWorldRecord) => {
+    const json = exportWorldToJson(record);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const safeName = record.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    link.download = `desa-harmoni-${safeName || 'save'}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    notify('File save (.json) berhasil diunduh!', 'green');
+  };
+
+  const handleImportWorld = async (file: File) => {
+    if (!user) return;
+    setAuthError(null);
     try {
-      await deleteCloudWorld(w.id, w.inviteCode);
-      setSavedWorlds((prev) => prev.filter((x) => x.id !== w.id));
+      const text = await file.text();
+      const imported = importWorldFromJson(text, user);
+      setSavedWorlds(listMyWorlds());
+      notify(`Dunia "${imported.name}" berhasil dimuat dari file!`, 'green');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Gagal menghapus dunia.');
+      setAuthError(err instanceof Error ? err.message : 'Gagal memuat file save.');
     }
   };
 
   const handleSaveWorldNow = useCallback(
-    async (silent = false) => {
+    (silent = false) => {
       if (!currentWorld) return;
-      if (!silent) setSavingCloud(true);
+      if (!silent) setSavingWorld(true);
       try {
         const w = worldRef.current;
-        await saveWorldToCloud(currentWorld.id, {
+        const saved = saveWorldToLocal(currentWorld.id, {
           name: currentWorld.name,
           dayCount: w.dayCount,
           timeOfDay: w.timeOfDay,
@@ -556,31 +589,35 @@ export default function App() {
           houseStage: w.sharedHouse.stage,
           savedState: buildSavedPayload(),
         });
+        if (saved) {
+          setCurrentWorld(saved);
+          setSavedWorlds(listMyWorlds());
+        }
         if (!silent) {
           sound.playCoin();
-          notify('Progres dunia tersimpan ke Cloud!', 'green');
+          notify('Progres dunia tersimpan di perangkat!', 'green');
         }
       } catch (err) {
         if (!silent) {
           notify(err instanceof Error ? err.message : 'Gagal menyimpan dunia.', 'rose');
         }
       } finally {
-        if (!silent) setSavingCloud(false);
+        if (!silent) setSavingWorld(false);
       }
     },
     [currentWorld, buildSavedPayload, notify]
   );
 
-  // Auto-save every 25s while playing
+  // Auto-save every 20s while playing
   useEffect(() => {
     if (screenState !== 'PLAYING' || !currentWorld) return;
     const id = setInterval(() => {
       handleSaveWorldNow(true);
-    }, 25000);
+    }, 20000);
     return () => clearInterval(id);
   }, [screenState, currentWorld, handleSaveWorldNow]);
 
-  // Real-time Firestore sync for Online 2-Player Co-op
+  // Real-time BroadcastChannel sync for 2-Tab Browser Co-op
   const localSlot: 1 | 2 =
     currentWorld && user && currentWorld.ownerId !== user.uid ? 2 : 1;
   const hasRemotePartner = Boolean(
@@ -619,7 +656,7 @@ export default function App() {
       pushLivePlayerState(currentWorld.id, slot === 1 ? 'p1' : 'p2', {
         uid: user.uid,
         slot,
-        name: user.displayName?.split(' ')[0] || p.name,
+        name: p.name,
         x: p.x,
         y: p.y,
         dir: p.dir,
@@ -628,7 +665,7 @@ export default function App() {
         coins: slot === 1 ? p1Coins : p2Coins,
         energy: p.energy,
         hunger: p.hunger,
-      }).catch(() => {});
+      });
     },
     [currentWorld, user, p1Coins, p2Coins]
   );
@@ -862,16 +899,18 @@ export default function App() {
   };
 
   const handleGiftCoins = (fromId: 1 | 2, amount: number) => {
+    const p1Label = worldRef.current.p1.name;
+    const p2Label = worldRef.current.p2.name;
     if (fromId === 1 && p1Coins >= amount) {
       setP1Coins((c) => c - amount);
       setP2Coins((c) => c + amount);
       sound.playCoin();
-      notify(`Raka mengirim ${amount} Koin ke Nadia`, 'gold');
+      notify(`${p1Label} mengirim ${amount} Koin ke ${p2Label}`, 'gold');
     } else if (fromId === 2 && p2Coins >= amount) {
       setP2Coins((c) => c - amount);
       setP1Coins((c) => c + amount);
       sound.playCoin();
-      notify(`Nadia mengirim ${amount} Koin ke Raka`, 'gold');
+      notify(`${p2Label} mengirim ${amount} Koin ke ${p1Label}`, 'gold');
     }
   };
 
@@ -945,9 +984,16 @@ export default function App() {
     >
       {/* Top Bar */}
       <header className="h-12 shrink-0 px-4 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-4 z-30">
-        <span className="font-display text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-          {currentWorld ? currentWorld.name : 'Desa Harmoni'}
-        </span>
+        <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+          <img
+            src={GAME_ICON_SRC}
+            alt="Ikon Desa Harmoni"
+            className="w-7 h-7 rounded-md object-cover object-top border border-amber-400/50 shrink-0"
+          />
+          <span className="font-display text-base font-bold tracking-tight text-white whitespace-nowrap truncate max-w-[160px] sm:max-w-none">
+            {currentWorld ? currentWorld.name : 'Desa Harmoni'}
+          </span>
+        </div>
 
         <nav className="flex items-center gap-4 text-xs sm:text-sm font-medium text-slate-300 overflow-x-auto">
           <button
@@ -1009,11 +1055,11 @@ export default function App() {
           {currentWorld && (
             <button
               type="button"
-              disabled={savingCloud}
+              disabled={savingWorld}
               onClick={() => handleSaveWorldNow(false)}
               className="px-3 py-1.5 text-xs font-semibold text-emerald-950 bg-emerald-400 hover:bg-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {savingCloud ? 'Menyimpan...' : 'Simpan'}
+              {savingWorld ? 'Menyimpan...' : 'Simpan'}
             </button>
           )}
           <button
@@ -1084,7 +1130,7 @@ export default function App() {
               <>
                 <span className="text-slate-500">·</span>
                 <span className="text-sky-300 flex items-center gap-1">
-                  <Cloud className="w-3 h-3" /> 2P Online
+                  <HardDrive className="w-3 h-3" /> 2 Tab Aktif
                 </span>
               </>
             )}
@@ -1262,22 +1308,23 @@ export default function App() {
         />
       )}
 
-      {/* Auth Login / World Creator Lobby Overlay */}
-      {(!authReady || !user || screenState === 'AUTH_LOBBY' || screenState === 'WORLD_CREATOR' || screenState === 'PAUSED') && (
+      {/* Local Profile / World Creator Lobby Overlay */}
+      {(!user || screenState === 'AUTH_LOBBY' || screenState === 'WORLD_CREATOR' || screenState === 'PAUSED') && (
         <AuthAndLobby
           user={user}
-          authLoading={!authReady || authBusy}
           worlds={savedWorlds}
-          worldsLoading={worldsLoading}
           initialJoinCode={initialJoinCode}
           p2AutoBot={p2AutoBot}
           onToggleBot={setP2AutoBot}
-          onGoogleLogin={handleGoogleLogin}
+          onLocalLogin={handleLocalLogin}
           onSignOut={handleSignOut}
           onCreateWorld={handleCreateWorld}
           onJoinWorld={handleJoinWorld}
           onSelectWorld={applySavedWorld}
+          onRenameCharacters={handleRenameCharacters}
           onDeleteWorld={handleDeleteWorld}
+          onExportWorld={handleExportWorld}
+          onImportWorld={handleImportWorld}
           errorMessage={authError}
         />
       )}
