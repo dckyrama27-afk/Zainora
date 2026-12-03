@@ -1,0 +1,230 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteCode(code) {
+      return code is string && code.size() >= 6 && code.size() <= 10 && code.matches('^[A-Z0-9]{6,10}$');
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && (!data.keys().hasAny(['photoURL']) || (data.photoURL is string && data.photoURL.size() <= 500));
+    }
+
+    function isValidInvite(data) {
+      return data.keys().hasAll(['code', 'worldId', 'ownerId', 'worldName', 'createdAt'])
+        && data.keys().hasOnly(['code', 'worldId', 'ownerId', 'worldName', 'createdAt'])
+        && isValidInviteCode(data.code)
+        && isValidId(data.worldId)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.worldName is string && data.worldName.size() >= 1 && data.worldName.size() <= 60;
+    }
+
+    function isValidWorld(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'mode', 'ownerId', 'guestId', 'memberIds',
+          'inviteCode', 'dayCount', 'timeOfDay', 'weather', 'houseStage',
+          'savedState', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'mode', 'ownerId', 'guestId', 'memberIds',
+          'inviteCode', 'dayCount', 'timeOfDay', 'weather', 'houseStage',
+          'savedState', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.mode in ['solo', 'coop']
+        && isValidId(data.ownerId)
+        && data.guestId is string && data.guestId.size() <= 128
+        && data.memberIds is list
+        && data.memberIds.size() >= 1 && data.memberIds.size() <= 2
+        && data.memberIds[0] is string && data.memberIds[0] == data.ownerId
+        && (data.memberIds.size() == 1 || (data.memberIds[1] is string && data.memberIds[1] == data.guestId))
+        && isValidInviteCode(data.inviteCode)
+        && data.dayCount is number && data.dayCount >= 1
+        && data.timeOfDay is number && data.timeOfDay >= 0 && data.timeOfDay <= 1
+        && data.weather in ['cerah', 'hujan']
+        && data.houseStage is number && data.houseStage >= 0 && data.houseStage <= 4
+        && data.savedState is map;
+    }
+
+    function getWorldData(worldId) {
+      return get(/databases/$(database)/documents/worlds/$(worldId)).data;
+    }
+
+    function isWorldMember(worldId) {
+      return request.auth.uid in getWorldData(worldId).memberIds;
+    }
+
+    function canControlPlayerSlot(worldId, slotId) {
+      return (slotId == 'p1' && request.auth.uid == getWorldData(worldId).ownerId)
+        || (slotId == 'p2' && (
+          (getWorldData(worldId).guestId != '' && request.auth.uid == getWorldData(worldId).guestId)
+          || (getWorldData(worldId).guestId == '' && request.auth.uid == getWorldData(worldId).ownerId)
+        ));
+    }
+
+    function isValidLivePlayer(data) {
+      return data.keys().hasAll([
+          'uid', 'slot', 'name', 'x', 'y', 'dir', 'walkFrame',
+          'tool', 'coins', 'energy', 'hunger', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'slot', 'name', 'x', 'y', 'dir', 'walkFrame',
+          'tool', 'coins', 'energy', 'hunger', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.slot in [1, 2]
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && data.x is number && data.x >= 0 && data.x <= 10000
+        && data.y is number && data.y >= 0 && data.y <= 10000
+        && data.dir in ['down', 'up', 'left', 'right']
+        && data.walkFrame is number && data.walkFrame >= 0 && data.walkFrame <= 4
+        && data.tool is string && data.tool.size() >= 1 && data.tool.size() <= 20
+        && data.coins is number && data.coins >= 0
+        && data.energy is number && data.energy >= 0 && data.energy <= 100
+        && data.hunger is number && data.hunger >= 0 && data.hunger <= 100;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /invites/{inviteCode} {
+      allow get: if isSignedIn() && isValidInviteCode(inviteCode);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidInviteCode(inviteCode)
+        && isValidInvite(incoming())
+        && incoming().code == inviteCode
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/worlds/$(incoming().worldId))
+        && getWorldData(incoming().worldId).ownerId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidInviteCode(inviteCode)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    match /worlds/{worldId} {
+      allow get: if isSignedIn() && isValidId(worldId) && request.auth.uid in existing().memberIds;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberIds;
+      allow create: if isSignedIn()
+        && isValidId(worldId)
+        && isValidWorld(incoming())
+        && incoming().id == worldId
+        && incoming().ownerId == request.auth.uid
+        && incoming().guestId == ''
+        && incoming().memberIds.size() == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(worldId)
+        && isValidWorld(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().inviteCode == existing().inviteCode
+        && incoming().mode == existing().mode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Existing member saves world progress
+          (
+            request.auth.uid in existing().memberIds
+            && incoming().guestId == existing().guestId
+            && incoming().memberIds == existing().memberIds
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'dayCount', 'timeOfDay', 'weather', 'houseStage', 'savedState', 'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Invited guest joins a coop world
+          (
+            existing().mode == 'coop'
+            && existing().guestId == ''
+            && existing().memberIds.size() == 1
+            && request.auth.uid != existing().ownerId
+            && incoming().guestId == request.auth.uid
+            && incoming().memberIds.size() == 2
+            && incoming().memberIds[1] == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'guestId', 'memberIds', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(worldId) && existing().ownerId == request.auth.uid;
+
+      match /players/{slotId} {
+        allow get: if isSignedIn()
+          && isValidId(worldId)
+          && (slotId == 'p1' || slotId == 'p2')
+          && isWorldMember(worldId);
+        allow list: if isSignedIn()
+          && isValidId(worldId)
+          && isWorldMember(worldId);
+        allow create: if isSignedIn()
+          && isValidId(worldId)
+          && (slotId == 'p1' || slotId == 'p2')
+          && isValidLivePlayer(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && isWorldMember(worldId)
+          && canControlPlayerSlot(worldId, slotId);
+        allow update: if isSignedIn()
+          && isValidId(worldId)
+          && (slotId == 'p1' || slotId == 'p2')
+          && isValidLivePlayer(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().slot == existing().slot
+          && incoming().updatedAt == request.time
+          && isWorldMember(worldId)
+          && canControlPlayerSlot(worldId, slotId);
+        allow delete: if false;
+      }
+    }
+  }
+}

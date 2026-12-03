@@ -1,0 +1,6 @@
+{
+  "name": "Desa Harmoni",
+  "description": "Game open-world 2 pemain bergaya pixel top-down dengan misi bertani, berburu, memancing, memperbaiki bangunan desa, dan berdagang dengan NPC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
